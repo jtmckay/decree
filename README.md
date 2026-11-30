@@ -35,7 +35,7 @@ Decisions are states of their own, cheapest first: a deterministic `check`, then
 curl -fsSL https://raw.githubusercontent.com/jtmckay/decree/main/install.sh | sh
 ```
 
-This installs the newest stable release (never a beta or release candidate while there is a stable one) as a static Linux x86-64 binary in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.1`. Elsewhere (macOS, ARM), build it from crates.io with `cargo install decree`, or from a tag: `cargo install --git https://github.com/jtmckay/decree --tag v0.6.1`.
+This installs the newest stable release (never a beta or release candidate while there is a stable one) as a static Linux x86-64 binary in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.2`. Elsewhere (macOS, ARM), build it from crates.io with `cargo install decree`, or from a tag: `cargo install --git https://github.com/jtmckay/decree --tag v0.6.2`.
 
 decree runs on Linux and macOS.
 
