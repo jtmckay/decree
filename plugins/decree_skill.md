@@ -935,7 +935,8 @@ scripts:
     ## Cron
 
     `.decree/machines/<machine>/cron/*.md` files are message templates that `decree daemon` drops into `inbox/` on a
-    schedule. The `cron:` key is a standard cron expression; the rest is an ordinary message.
+    schedule. The `cron:` key is a standard cron expression, in the daemon's local time zone (`TZ`, else the
+    system's); the rest is an ordinary message.
 
     ```markdown
     ---

@@ -1,7 +1,9 @@
 use crate::error::DecreeError;
 use crate::layout;
 use crate::message::Message;
+#[cfg(test)]
 use chrono::Utc;
+use chrono::{DateTime, Local, TimeZone, Timelike};
 use serde_norway::{Mapping, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -148,40 +150,46 @@ impl CronTracker {
         Self::default()
     }
 
-    /// Check if a cron file is due and hasn't already fired this minute.
-    /// Returns true if the job should fire. A `@reboot` file is never due: it fires only
-    /// when the daemon starts.
+    /// Whether a cron file is due now and has not fired this minute: its schedule includes
+    /// the current minute in the daemon's local time zone (`TZ`, else the system's), as
+    /// Vixie cron reads a crontab. A `@reboot` file is never due: it fires only when the
+    /// daemon starts.
     pub fn is_due(&self, cron_file: &CronFile) -> bool {
+        self.is_due_at(cron_file, &Local::now())
+    }
+
+    /// `is_due` at `now`, in `now`'s time zone. The minute matches when the schedule
+    /// includes its start: a file fires during the minute it names, never before it.
+    fn is_due_at<Z: TimeZone>(&self, cron_file: &CronFile, now: &DateTime<Z>) -> bool
+    where
+        Z::Offset: std::fmt::Display,
+    {
         let When::Schedule(schedule) = &cron_file.when else {
             return false;
         };
-        let now = Utc::now();
-        let minute_key = now.format("%Y%m%d%H%M").to_string();
-
-        // Check if already fired this minute
-        if let Some(last) = self.last_fire.get(&cron_file.filename) {
-            if last == &minute_key {
-                return false;
-            }
+        if self.last_fire.get(&cron_file.filename) == Some(&minute_key(now)) {
+            return false;
         }
-
-        // Check if the cron expression matches the current time
-        // Get the next upcoming occurrence and see if it falls within the current minute
-        if let Some(next) = schedule.upcoming(Utc).next() {
-            let diff = next.signed_duration_since(now);
-            // If the next occurrence is within 60 seconds, the current minute matches
-            diff.num_seconds() < 60
-        } else {
-            false
-        }
+        now.with_second(0)
+            .and_then(|t| t.with_nanosecond(0))
+            .is_some_and(|minute| schedule.includes(minute))
     }
 
-    /// Record that a cron file has fired.
+    /// Record that a cron file has fired this minute.
     pub fn mark_fired(&mut self, cron_file: &CronFile) {
-        let minute_key = Utc::now().format("%Y%m%d%H%M").to_string();
         self.last_fire
-            .insert(cron_file.filename.clone(), minute_key);
+            .insert(cron_file.filename.clone(), minute_key(&Local::now()));
     }
+}
+
+/// The minute `t` falls in, in its own time zone ("202603041530"). A local time that
+/// occurs twice (the hour repeated when daylight saving time ends) has one key, so a file
+/// that names it fires once.
+fn minute_key<Z: TimeZone>(t: &DateTime<Z>) -> String
+where
+    Z::Offset: std::fmt::Display,
+{
+    t.format("%Y%m%d%H%M").to_string()
 }
 
 /// The message a fired cron job queues: the cron file's keys in the order written, without
@@ -355,6 +363,27 @@ mod tests {
 
         // Second check within same minute: should return false
         assert!(!tracker.is_due(&cf));
+    }
+
+    /// A schedule is read in the daemon's time zone, and a file fires during the minute it
+    /// names, not the minute before.
+    #[test]
+    fn test_due_in_the_minute_it_names_in_the_local_time_zone() {
+        use chrono::FixedOffset;
+        let cf =
+            parse_cron_file("develop", "nine.md", "---\ncron: \"0 9 * * *\"\n---\nB.\n").unwrap();
+        let tracker = CronTracker::new();
+        let plus_two = FixedOffset::east_opt(2 * 3600).unwrap();
+        let at = |h, m, s| plus_two.with_ymd_and_hms(2026, 11, 30, h, m, s).unwrap();
+        assert!(tracker.is_due_at(&cf, &at(9, 0, 0)));
+        assert!(tracker.is_due_at(&cf, &at(9, 0, 59)));
+        assert!(
+            !tracker.is_due_at(&cf, &at(8, 59, 30)),
+            "fires a minute early"
+        );
+        assert!(!tracker.is_due_at(&cf, &at(9, 1, 0)));
+        // 09:00 UTC is 11:00 here: not due.
+        assert!(!tracker.is_due_at(&cf, &at(11, 0, 0)));
     }
 
     #[test]

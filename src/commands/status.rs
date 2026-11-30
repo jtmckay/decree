@@ -781,10 +781,10 @@ fn cron_json(cf: &cron::CronFile) -> Value {
     let (next, at_daemon_start) = match &cf.when {
         cron::When::DaemonStart => (None, true),
         cron::When::Schedule(schedule) => (
-            schedule
-                .upcoming(Utc)
-                .next()
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            schedule.upcoming(Local).next().map(|t| {
+                t.with_timezone(&Utc)
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            }),
             false,
         ),
     };

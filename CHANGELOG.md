@@ -4,6 +4,10 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Fixed
+
+- A cron file's schedule is read in the daemon's local time zone (`TZ`, else the system's), as Vixie cron reads a crontab, and as `decree status --cron` already showed its next run ([Cron files](docs/reference/messages.md#cron-files)); `decree daemon` read it in UTC, so a project outside UTC saw a file fire hours from the time `status` gave. A file also fires during the minute it names: it fired in the minute before (`0 9 * * *` at 08:59). `status --cron --format json` still gives `next` as an RFC 3339 UTC instant, now of the local schedule.
+
 ## [0.6.1] - 2026-11-25
 
 ### Fixed
