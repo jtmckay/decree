@@ -14,6 +14,7 @@
 //! `decree pause` writes the one file that is not about a run, `pause.md` (`kind: pause`): it
 //! holds the queue until `decree resume` deletes it.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -359,12 +360,8 @@ fn message(ctx: &Context, heading: &str, entries: &[Entry]) -> String {
     out
 }
 
-/// What the files in `.decree/attention/` hold now. With `release`, first deletes the `hold`
-/// of every run whose attention file a person deleted, which releases it.
-pub fn holds(ctx: &Context, release: bool) -> Result<Holds, InterpreterError> {
-    if release {
-        release_dropped_holds(ctx)?;
-    }
+/// What the files in `.decree/attention/` hold now.
+pub fn holds(ctx: &Context) -> Result<Holds, InterpreterError> {
     let dir = dir(&ctx.project_root);
     let mut holds = Holds::default();
     for entry in list(&ctx.project_root).map_err(io_err(&dir))? {
@@ -453,25 +450,52 @@ pub fn resume(project_root: &Path) -> io::Result<bool> {
     }
 }
 
-/// The `hold` of each run whose attention file is gone, once the run is not active: a
+/// Delete the `hold` of each run whose attention file is gone, once the run is not active: a
 /// person dropped the run, so the queue goes on. decree writes the file under the run's
 /// lock, so a run that has just written its `hold` is never caught between.
-fn release_dropped_holds(ctx: &Context) -> Result<(), InterpreterError> {
+///
+/// `watched` names the runs to check: those this returned at the last pass. `None` (a
+/// daemon's first pass) checks every run in `runs/`, since a run finished in `failed` can
+/// hold and is not open. Returns the runs to check at the next pass: each with a `hold`
+/// whose attention file is there now, and each still active. A `hold` is only read when
+/// decree writes the run's attention file, so one whose file was written and deleted
+/// between two passes holds nothing; the next start's sweep deletes it.
+pub fn release_dropped_holds(
+    ctx: &Context,
+    watched: Option<&BTreeSet<String>>,
+) -> Result<BTreeSet<String>, InterpreterError> {
     let runs = ctx.runs_dir();
     let attention = dir(&ctx.project_root);
-    for id in run_ids(&runs).map_err(io_err(&runs))? {
+    let ids: Vec<String> = match watched {
+        Some(watched) => watched.iter().cloned().collect(),
+        None => run_ids(&runs).map_err(io_err(&runs))?,
+    };
+    let mut next = BTreeSet::new();
+    for id in ids {
         let run_dir = runs.join(&id);
         let hold = run_dir.join(HOLD_FILE);
-        if !hold.exists() || attention.join(format!("{id}.md")).exists() {
+        if !hold.exists() {
+            continue;
+        }
+        if attention.join(format!("{id}.md")).exists() {
+            next.insert(id);
             continue;
         }
         let lock = lock_state(&run_dir).map_err(io_err(&run_dir))?;
         if matches!(lock, LockState::Live(_)) {
+            next.insert(id);
             continue;
         }
         remove_if_present(&hold).map_err(io_err(&hold))?;
     }
-    Ok(())
+    for entry in list(&ctx.project_root).map_err(io_err(&attention))? {
+        if let Some(id) = entry.name.strip_suffix(".md") {
+            if runs.join(id).join(HOLD_FILE).exists() {
+                next.insert(id.to_string());
+            }
+        }
+    }
+    Ok(next)
 }
 
 /// Write or delete run `id`'s attention file for its status now, then do the same for each

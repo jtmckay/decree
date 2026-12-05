@@ -267,7 +267,14 @@ pub fn create_run_dir(decree_dir: &Path) -> Result<(String, PathBuf), MessageErr
         }
     })?;
     let dir = runs.join(&id);
+    mark_open(decree_dir, &id)?;
     Ok((id, dir))
+}
+
+/// Write `.decree/open/<id>` for the run folder just created (docs/reference/messages.md,
+/// Open runs).
+fn mark_open(decree_dir: &Path, id: &str) -> Result<(), MessageError> {
+    crate::open::add(decree_dir, id).map_err(io_err(&crate::open::dir(decree_dir).join(id)))
 }
 
 /// A new message id (docs/reference/messages.md, Frontmatter keys): the UTC time to the
@@ -514,7 +521,10 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
             std::fs::create_dir_all(&runs).map_err(io_err(&runs))?;
             let dir = runs.join(id);
             match std::fs::create_dir(&dir) {
-                Ok(()) => (id.clone(), dir),
+                Ok(()) => {
+                    mark_open(decree_dir, id)?;
+                    (id.clone(), dir)
+                }
                 // Another process created the folder and is about to rename the file.
                 Err(e)
                     if e.kind() == io::ErrorKind::AlreadyExists
@@ -543,10 +553,12 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let _ = std::fs::remove_dir(&run_dir);
+            let _ = crate::open::remove(decree_dir, &id);
             return Ok(None);
         }
         Err(e) => {
             let _ = std::fs::remove_dir(&run_dir);
+            let _ = crate::open::remove(decree_dir, &id);
             return Err(io_err(&path)(e));
         }
     }
@@ -981,6 +993,12 @@ mod tests {
         // The loser leaves no run folder behind.
         let runs = std::fs::read_dir(decree.join("runs")).unwrap().count();
         assert_eq!(runs, won.len());
+        // Nor a file in `open/`: the winner's run is open.
+        let open: Vec<String> = std::fs::read_dir(decree.join("open"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(open, won.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
         assert!(!decree.join("inbox/a.md").exists());
         won.len()
     }
@@ -1006,6 +1024,10 @@ mod tests {
             "---\nid: run-b\n---\nbody\r\n"
         );
         assert_eq!(c.message.unwrap().body, "body\r\n");
+        assert!(
+            decree.join("open/run-b").is_file(),
+            "the claimed run is open"
+        );
         assert!(claim(&decree, "b.md").unwrap().is_none());
     }
 
@@ -1022,6 +1044,9 @@ mod tests {
         let bad = claim(&decree, "d.md").unwrap().unwrap();
         assert!(is_valid_id(&bad.id) && bad.id != "../escape");
         assert!(bad.id_problem.unwrap().starts_with("`id` must be"));
+        for id in ["run-c", again.id.as_str(), bad.id.as_str()] {
+            assert!(decree.join("open").join(id).is_file(), "{id} is open");
+        }
     }
 
     #[test]

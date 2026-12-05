@@ -4,6 +4,7 @@ schema/
 .env*
 !.env.example
 attention/
+open/
 process.log
 cache/
 ai-use.md

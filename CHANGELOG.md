@@ -4,6 +4,10 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Changed
+
+- A daemon pass reads only the runs that are open, not every run the project has made ([Open runs](docs/reference/messages.md#open-runs), [D101](docs/decisions.md#d101-an-index-of-open-runs-reconciled-from-the-logs)). `.decree/open/` holds one empty file per run that has not finished; decree writes it when a run folder is created or `decree retry` reopens a run, and deletes it when the run appends `run_finished` or `decree_prune` removes the folder. Each daemon start reconciles it with `runs/`, so a project made by 0.6 needs nothing done, and deleting `open/` is safe. `decree init`'s `.decree/.gitignore` ignores `open/`; `decree upgrade` does not rewrite that file, so add the line `open/` to an existing project's `.decree/.gitignore`. Every daemon of a project should run the same decree version: a 0.6 daemon writes no `open/`, so a newer one sees the runs it starts only at its own next start.
+
 ## [0.6.2] - 2026-11-30
 
 ### Fixed

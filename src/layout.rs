@@ -34,6 +34,11 @@ pub const CACHE_DIR: &str = "cache";
 /// one decree cannot read, stops `process` and `daemon` (docs/reference/cli.md, Attention).
 pub const ATTENTION_DIR: &str = "attention";
 
+/// `.decree/open/`: one empty file per run that has not finished, named by its id, which
+/// every per-pass loop over runs reads instead of `runs/` (docs/reference/messages.md, Open
+/// runs). Derived from the runs' logs, and safe to delete.
+pub const OPEN_DIR: &str = "open";
+
 /// `runs/<id>/hold`: written by a script (the built-in `keep`), it makes the run's
 /// attention file hold the queue (docs/reference/scripts.md, Run directory).
 pub const HOLD_FILE: &str = "hold";

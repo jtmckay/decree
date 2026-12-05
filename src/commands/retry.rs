@@ -20,7 +20,7 @@ use crate::commands::process::context;
 use crate::error::DecreeError;
 use crate::events::{current_state, first_text, is_transition, run_attempt, text, Event, EventLog};
 use crate::interpreter::recover::{mirror_state, RunStatus};
-use crate::layout::MESSAGE_FILE;
+use crate::layout::{DECREE_DIR, MESSAGE_FILE};
 use crate::message::{is_valid_id, RunLock};
 
 /// Run `decree retry`: make run `id` `pending` in `state`, by default the state it was in
@@ -100,6 +100,9 @@ pub fn run(
         }),
     )?;
     mirror_state(&run_dir.join(MESSAGE_FILE), &target)?;
+    // A finished run is open again (docs/reference/messages.md, Open runs). After the event,
+    // not before: a pass that read the log still ending in `run_finished` would drop it.
+    crate::open::record(&ctx.project_root.join(DECREE_DIR), id)?;
     attention::release(&ctx, id)?;
     attention::record(&ctx, id)?;
     if format == Format::Json {

@@ -576,6 +576,10 @@ impl<'a> Interpreter<'a> {
             "run_finished",
             json!({ "state": m.nodes[last].id, "duration_ms": duration_ms }),
         )?;
+        crate::open::release(
+            &self.ctx.project_root.join(DECREE_DIR),
+            &self.executor.info().run_id,
+        )?;
         Ok(Outcome::Finished(m.nodes[last].id.clone()))
     }
 

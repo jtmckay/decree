@@ -77,7 +77,7 @@ Each building block has its own directory in `.decree/`:
 
 ```text
 .decree/
-  .gitignore                        # contains: inbox/, runs/, schema/, the .env* files but .env.example, attention/, process.log, cache/, ai-use.md, and machines/** but each machine's order/, graph.md and *.git.* files
+  .gitignore                        # contains: inbox/, runs/, schema/, the .env* files but .env.example, attention/, open/, process.log, cache/, ai-use.md, and machines/** but each machine's order/, graph.md and *.git.* files
   inbox/                            # queued messages: *.md; files starting with "." are ignored
   runs/<message id>/                # one folder per run, created when the message is claimed
     message.md                      # the claimed message; decree mirrors frontmatter `state`
@@ -106,9 +106,10 @@ Each building block has its own directory in `.decree/`:
   archive/<name>/<time>.md          # written by `decree install`, never committed (its own .gitignore is `*`): what an install replaced, an installed copy edited in place (exported as a plugin file) or a plugin file, which `decree install <file>` restores (plugins.md)
   process.log                       # what `daemon` prints as runs go, its last 2 MiB, even with --quiet (cli.md, Output)
   attention/<id>.md                 # a run that needs a person: what happened and the command; one that holds stops its group's runs (cli.md, Attention)
+  open/<id>                          # empty: a run that has not finished, the runs a daemon pass reads; derived from the logs, safe to delete (messages.md, Open runs)
 ```
 
-`plugins/`, `system.md` and each machine's `order/`, `graph.md` and `state/**/*.git.*` are committed to git; `inbox/`, `runs/`, the rest of `machines/`, `cache/`, `archive/`, `process.log`, `attention/` and the `.env*` files but `.env.example` are not. A run folder may also hold `received/` (delivered replies, [Replies](messages.md#replies)), `request.json` and `reply.json` (in a router run, [Model](runs.md#model)).
+`plugins/`, `system.md` and each machine's `order/`, `graph.md` and `state/**/*.git.*` are committed to git; `inbox/`, `runs/`, the rest of `machines/`, `cache/`, `archive/`, `process.log`, `attention/`, `open/` and the `.env*` files but `.env.example` are not. A run folder may also hold `received/` (delivered replies, [Replies](messages.md#replies)), `request.json` and `reply.json` (in a router run, [Model](runs.md#model)).
 
 ### No configuration file
 

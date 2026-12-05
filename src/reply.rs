@@ -14,7 +14,7 @@ use crate::events::{first_text, is_type, strings, text, Event, EventLog, EVENTS_
 use crate::interpreter::recover::{run_status, RunStatus};
 use crate::interpreter::{io_err, Context, InterpreterError};
 use crate::layout::RECEIVED_DIR;
-use crate::message::{self, lock_state, run_ids, LockState, Message, RunLock, LOCK_FILE};
+use crate::message::{self, lock_state, LockState, Message, RunLock, LOCK_FILE};
 
 /// The wait a reply answers: a run whose status is `waiting` for a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,17 +283,16 @@ impl Overdue {
     }
 }
 
-/// Every run, in `id` order, that `owns` is true for and that waits for a reply past its
-/// `timeout_at` at `now`.
+/// Every open run (`.decree/open/`), in `id` order, that `owns` is true for and that waits
+/// for a reply past its `timeout_at` at `now`.
 pub fn overdue(
     ctx: &Context,
     now: DateTime<Utc>,
     owns: impl Fn(&str) -> bool,
 ) -> Result<Vec<Overdue>, InterpreterError> {
-    let runs_dir = ctx.runs_dir();
     let mut overdue = Vec::new();
-    for id in run_ids(&runs_dir).map_err(io_err(&runs_dir))? {
-        if ctx.run_finished(&id)?.is_some() || !owns(&id) {
+    for id in crate::open::runs(ctx)? {
+        if !owns(&id) {
             continue;
         }
         let events = ctx.events(&id)?;
@@ -312,17 +311,16 @@ pub fn overdue(
     Ok(overdue)
 }
 
-/// The earliest `timeout_at` of a run that `owns` is true for and that waits only on a timer:
+/// The earliest `timeout_at` of an open run that `owns` is true for and that waits only on a timer:
 /// a reply wait with `attention: false` and a `timeout` (docs/reference/cli.md, `daemon
 /// --once`). A wait for a person or a program is no timer: `--once` leaves it for the summary.
 pub fn next_timer(
     ctx: &Context,
     owns: impl Fn(&str) -> bool,
 ) -> Result<Option<DateTime<Utc>>, InterpreterError> {
-    let runs_dir = ctx.runs_dir();
     let mut next: Option<DateTime<Utc>> = None;
-    for id in run_ids(&runs_dir).map_err(io_err(&runs_dir))? {
-        if ctx.run_finished(&id)?.is_some() || !owns(&id) {
+    for id in crate::open::runs(ctx)? {
+        if !owns(&id) {
             continue;
         }
         let events = ctx.events(&id)?;

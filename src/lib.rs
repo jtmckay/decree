@@ -15,6 +15,7 @@ pub(crate) mod layout;
 pub(crate) mod machine;
 pub(crate) mod message;
 pub(crate) mod official;
+pub(crate) mod open;
 pub(crate) mod plugin;
 pub(crate) mod reply;
 pub(crate) mod runtime;

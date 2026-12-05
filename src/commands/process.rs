@@ -32,6 +32,7 @@ use crate::layout::MESSAGE_FILE;
 use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR};
 use crate::machine::FAILED;
 use crate::message::{self, Claim, Message, RunLock, ARRIVED_AS};
+use crate::open;
 use crate::reply::{self, Delivery};
 use crate::runtime::{self};
 use crate::slots::SlotGuard;
@@ -161,6 +162,9 @@ pub(crate) struct Pipeline {
     held: HashSet<String>,
     /// What the last pass printed about those files, so it is printed once, until it changes.
     held_note: Option<String>,
+    /// The runs whose `hold` the next pass checks for a deleted attention file: those whose
+    /// file was there at the last pass. `None` until the first pass, which checks every run.
+    held_runs: Option<BTreeSet<String>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     done_tx: Sender<Done>,
     done_rx: Receiver<Done>,
@@ -219,6 +223,7 @@ impl Pipeline {
             in_flight: HashSet::new(),
             held: HashSet::new(),
             held_note: None,
+            held_runs: None,
             workers: Vec::new(),
             done_tx,
             done_rx,
@@ -251,7 +256,11 @@ impl Pipeline {
     /// Read what `.decree/attention/` holds: the slot keys whose runs wait, and a notice, once
     /// until it changes, of the files that hold them.
     fn read_holds(&mut self) -> Result<(), Stop> {
-        let holds = attention::holds(&self.ctx, true)?;
+        self.held_runs = Some(attention::release_dropped_holds(
+            &self.ctx,
+            self.held_runs.as_ref(),
+        )?);
+        let holds = attention::holds(&self.ctx)?;
         self.held = holds.keys.keys().cloned().collect();
         let note = holds.keys_message(&self.ctx);
         if note != self.held_note {
@@ -368,7 +377,7 @@ impl Pipeline {
         if self.shutdown() {
             return Err(Stop::Interrupted);
         }
-        match attention::holds(&self.ctx, false)?.all_message(&self.ctx) {
+        match attention::holds(&self.ctx)?.all_message(&self.ctx) {
             Some(message) => Err(Stop::Held(message)),
             None => Ok(()),
         }
@@ -501,14 +510,12 @@ impl Pipeline {
 
     /// Every `pending` run this process runs, in `id` order: after `decree retry`, a delivered
     /// reply or timeout, a finished child, or a delivery another process made. A run another
-    /// process holds is `active`, not `pending`.
+    /// process holds is `active`, not `pending`. Only open runs are read (`.decree/open/`,
+    /// docs/reference/messages.md, Open runs).
     pub(crate) fn pending(&self) -> Result<Vec<String>, Stop> {
         let mut pending = Vec::new();
-        for id in message::run_ids(&self.ctx.runs_dir())? {
-            if self.ctx.run_finished(&id)?.is_none()
-                && self.ctx.status_of(&id)?.0 == RunStatus::Pending
-                && self.may_step(&id)
-            {
+        for id in open::runs(&self.ctx)? {
+            if self.ctx.status_of(&id)?.0 == RunStatus::Pending && self.may_step(&id) {
                 pending.push(id);
             }
         }
@@ -1026,6 +1033,7 @@ fn reject(
     let run_dir = ctx.runs_dir().join(id);
     let mut events = EventLog::open(&run_dir, id, machine, trigger)?;
     recover::reject(&mut events, &run_dir, file, reason, mirror)?;
+    crate::open::release(&ctx.project_root.join(DECREE_DIR), id)?;
     attention::record(ctx, id)?;
     report::notice(format!("{file}: invalid message: {reason}"));
     Ok(Outcome::Finished(FAILED.to_string()))
@@ -1035,8 +1043,8 @@ fn reject(
 /// `description`), its wait id and options, and a `decree reply` command for each option
 /// (docs/reference/messages.md, Replies).
 fn print_waiting(ctx: &Context, filter: &MachineFilter) -> Result<(), DecreeError> {
-    for id in message::run_ids(&ctx.runs_dir())? {
-        if ctx.run_finished(&id)?.is_some() || !owns(ctx, filter, &id) {
+    for id in open::runs(ctx)? {
+        if !owns(ctx, filter, &id) {
             continue;
         }
         let events = ctx.events(&id)?;
@@ -1063,4 +1071,147 @@ fn print_waiting(ctx: &Context, filter: &MachineFilter) -> Result<(), DecreeErro
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interpreter::recover::logs_read;
+    use crate::layout::HOLD_FILE;
+    use std::fs;
+    use tempfile::TempDir;
+
+    const HELLO: &str = "\
+name: hello
+description: One script, then done.
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+    const CLAIMED: &str = r#"{"type":"transition","machine":"hello","from":null,"event":"claimed","to":"work","source":"claim","exit_code":null}"#;
+
+    /// Write `runs/<id>/` with a `message.md` for `hello` and `events.jsonl` with `lines`.
+    fn run(root: &Path, id: &str, lines: &[&str]) {
+        let dir = root.join(DECREE_DIR).join("runs").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(MESSAGE_FILE),
+            "---\nmachine: hello\nstate: work\n---\nGo.\n",
+        )
+        .unwrap();
+        fs::write(dir.join("events.jsonl"), lines.join("\n") + "\n").unwrap();
+    }
+
+    /// Machine `hello` and its script in `decree`.
+    fn hello(decree: &Path) {
+        let scripts = decree.join("machines/hello/scripts");
+        fs::create_dir_all(&scripts).unwrap();
+        fs::write(decree.join("machines/hello/machine.yml"), HELLO).unwrap();
+        fs::write(scripts.join("work"), "#!/bin/sh\n").unwrap();
+        let mut perms = fs::metadata(scripts.join("work")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        fs::set_permissions(scripts.join("work"), perms).unwrap();
+    }
+
+    fn pipeline(root: &Path) -> Pipeline {
+        let project = Project::load(root).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        Pipeline::new(root, project, shutdown, "", &Select::default()).unwrap()
+    }
+
+    /// AC: with 1000 finished runs and one `pending`, a pass looking for `pending` runs reads
+    /// the log of the open run only.
+    #[test]
+    fn a_pass_reads_only_the_open_runs_logs() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let decree = root.join(DECREE_DIR);
+        hello(&decree);
+        let done = r#"{"type":"transition","machine":"hello","from":"work","event":"done","to":"done","source":"exit_code","exit_code":0}"#;
+        let finished =
+            r#"{"type":"run_finished","machine":"hello","state":"done","duration_ms":0}"#;
+        for n in 0..1000 {
+            run(
+                root,
+                &format!("20260101T000000.000000Z-{n:06x}"),
+                &[CLAIMED, done, finished],
+            );
+        }
+        let retried = r#"{"type":"transition","machine":"hello","from":"work","event":"retry","to":"work","source":"retry","exit_code":null}"#;
+        let pending = "20270101T000000.000000Z-000000";
+        run(root, pending, &[CLAIMED, retried]);
+
+        // A project made before the index: the start reconciles it from `runs/`.
+        let mut p = pipeline(root);
+        p.recover().map_err(Stop::into_error).unwrap();
+        assert_eq!(open::runs(&p.ctx).unwrap(), [pending]);
+
+        logs_read::take();
+        assert_eq!(p.pending().map_err(Stop::into_error).unwrap(), [pending]);
+        assert_eq!(logs_read::take(), [pending]);
+        // So do the reply timer and timeout checks of a pass.
+        assert_eq!(reply::next_timer(&p.ctx, |_| true).unwrap(), None);
+        assert!(reply::overdue(&p.ctx, chrono::Utc::now(), |_| true)
+            .unwrap()
+            .is_empty());
+        assert_eq!(logs_read::take(), [pending]);
+    }
+
+    /// The first pass after a start looks at every run's `hold`; later passes look only at
+    /// the runs whose attention file held when last read, so a pass does not grow with
+    /// history, and a run whose file a person deleted still has its `hold` released.
+    #[test]
+    fn a_pass_releases_dropped_holds_of_watched_runs_only() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let decree = root.join(DECREE_DIR);
+        hello(&decree);
+        let failed =
+            r#"{"type":"run_finished","machine":"hello","state":"failed","duration_ms":0}"#;
+        let held = "20260101T000000.000000Z-000001";
+        let dropped = "20260101T000000.000000Z-000002";
+        for id in [held, dropped] {
+            run(root, id, &[CLAIMED, failed]);
+            fs::write(decree.join("runs").join(id).join(HOLD_FILE), "changes\n").unwrap();
+        }
+        let mut p = pipeline(root);
+        attention::record(&p.ctx, held).unwrap();
+        // The start's pass sweeps `runs/`: `dropped` has no attention file, so its `hold` goes.
+        p.read_holds().map_err(Stop::into_error).unwrap();
+        assert!(decree.join("runs").join(held).join(HOLD_FILE).exists());
+        assert!(!decree.join("runs").join(dropped).join(HOLD_FILE).exists());
+        assert!(!p.held.is_empty());
+
+        // A `hold` with no attention file in a run no pass saw hold is not looked at...
+        fs::write(decree.join("runs").join(dropped).join(HOLD_FILE), "x\n").unwrap();
+        // ...while the watched run whose file a person deleted is released.
+        fs::remove_file(decree.join("attention").join(format!("{held}.md"))).unwrap();
+        p.read_holds().map_err(Stop::into_error).unwrap();
+        assert!(!decree.join("runs").join(held).join(HOLD_FILE).exists());
+        assert!(decree.join("runs").join(dropped).join(HOLD_FILE).exists());
+        assert!(p.held.is_empty());
+    }
+
+    /// A name in `open/` whose run folder is gone, or whose log ends in `run_finished`, is
+    /// deleted and skipped by a pass.
+    #[test]
+    fn a_pass_drops_stale_names() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let decree = root.join(DECREE_DIR);
+        hello(&decree);
+        let failed =
+            r#"{"type":"run_finished","machine":"hello","state":"failed","duration_ms":0}"#;
+        run(root, "finished-1", &[CLAIMED, failed]);
+        open::add(&decree, "finished-1").unwrap();
+        open::add(&decree, "gone-1").unwrap();
+        let p = pipeline(root);
+        assert!(p.pending().map_err(Stop::into_error).unwrap().is_empty());
+        assert_eq!(fs::read_dir(open::dir(&decree)).unwrap().count(), 0);
+    }
 }

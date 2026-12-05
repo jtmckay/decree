@@ -178,7 +178,7 @@ fn overview(
     let mut groups: Vec<(RunStatus, Row)> = Vec::new();
     let mut finished: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     // What the files in `.decree/attention/` hold: a held machine's runs and messages wait.
-    let holds = attention::holds(ctx, false)?;
+    let holds = attention::holds(ctx)?;
     let held = |machine: &str| {
         !holds.all.is_empty()
             || holds
