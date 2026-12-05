@@ -4,6 +4,8 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-05
+
 ### Added
 
 - A sender's retry queues a message once: idempotency keys ([Retries](docs/reference/messages.md#retries), [D106](docs/decisions.md#d106-a-repeated-idempotency-key-returns-the-first-messages-id)). A message may carry `idempotency_key`, 1 to 255 printable ASCII characters, from its frontmatter, `decree emit --idempotency-key <key>` or the socket `emit`'s `idempotency_key` (the flag or param overrides the frontmatter); it stays in `message.md`. A message whose key a message took within the last 24 hours queues nothing, whatever it says, even into a full queue: `decree emit` prints the first message's id and exits 0 (`--format json` adds `"duplicate": true`), and the socket answers `{ "id": "<first id>", "duplicate": true }`, as the IETF `Idempotency-Key` header and Stripe answer a repeated key. Keys are kept 24 hours in `.decree/keys/`, one file per key named by its SHA-256, written under an `flock` on `keys/.lock`, so two concurrent emits with one key queue once; the writer deletes expired files. A file written straight into `inbox/` records its key as it arrives; one with a key already taken becomes a failed `invalid_message` run, ``duplicate idempotency_key; first queued as <id>``, that does not hold the queue. Replies take no key. A key that is not 1 to 255 printable ASCII characters is refused, and `decree check` reports it (M2, M3). `message.schema.json`, `cli/emit.schema.json` and `openrpc.json` describe the key and `duplicate`. `keys/` ignores itself: decree writes `keys/.gitignore`, holding a comment and `*`, when it creates the folder, so `.decree/.gitignore` does not list it and a project made by 0.6 needs nothing edited.
@@ -223,7 +225,8 @@ The entries below are the changes made to the 0.5 contract since migration 70 (`
 - The documents and examples agree with decree 0.5 again, and `tests/docs_api_test.rs` keeps them so (migration 87): the reference's settings table names "Retries" instead of 0.4's `max_retries`; `docs/services.md`'s systemd example uses `use_comfy` and `use_ollama`, as `examples/tmux-services/` does; a claimed message gains `id` and `trigger`, not `parent` (README, `decree help`); `events.jsonl` puts `run_id` and `machine` on every line, but `state` only on events about a state (README, `examples/feature/` and `examples/observability/`, which also named a `router` event type that does not exist); `decree graph` takes no machine argument (`examples/feature/`, `graph.md`); a script names its event in `$DECREE_EVENT_FILE` rather than printing it (the `feature` machine's comment, the skill); the skill lists V1–V21 and warns about stale schemas too; `decree graph` and `decree tail` document their exit code 1; three error messages in `cli.md` and `graph.md` render as code again; `docs/routers.md`'s `local_model` fragment shows its options; and `runs.md` shows four recorded `events.jsonl` lines.
 - `develop`'s `verify` can fail: it asks the AI to end its reply with `VERDICT: pass` or `VERDICT: fail` and names that event, and a reply without one fails the attempt. It asked the AI to exit 1, but `claude -p` exits 0 whatever the model concludes, so `verify` always passed (migration 96).
 
-[Unreleased]: https://github.com/jtmckay/decree/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/jtmckay/decree/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/jtmckay/decree/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/jtmckay/decree/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/jtmckay/decree/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/jtmckay/decree/compare/v0.5.0...v0.6.0
