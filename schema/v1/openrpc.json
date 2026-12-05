@@ -16,7 +16,7 @@
     {
       "name": "emit",
       "summary": "Queue a new message, as `decree emit` does.",
-      "description": "Either `message`, the whole text `decree emit` would read on stdin (frontmatter naming a `machine`, then the body), or `machine` with optional `params` (typed as the machine's `data`) and `body`. The same checks as `decree emit` with no emitting run: the target machine, its typed params, its `queue` bound, `max_depth`.",
+      "description": "Either `message`, the whole text `decree emit` would read on stdin (frontmatter naming a `machine`, then the body), or `machine` with optional `params` (typed as the machine's `data`) and `body`. The same checks as `decree emit` with no emitting run: the target machine, its typed params, its `queue` bound, `max_depth`. With an `idempotency_key` a message took within the last 24 hours, nothing is queued, whatever this message says, and the result is the first message's id with `duplicate: true`, even when the machine's queue is full: a sender that retries acks as it would have.",
       "paramStructure": "by-name",
       "params": [
         {
@@ -39,10 +39,15 @@
           "description": "The message's body, byte for byte.",
           "schema": { "type": "string" }
         },
+        {
+          "name": "idempotency_key",
+          "description": "Names this request, as the `Idempotency-Key` HTTP header does: the message's `idempotency_key`, over its frontmatter's. A NATS sender gives its stream sequence or `Nats-Msg-Id`, an HTTP sender its `Idempotency-Key` header. One key names one request: a repeat within 24 hours queues nothing.",
+          "schema": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[ -~]+$" }
+        },
         { "$ref": "#/components/contentDescriptors/traceparent" },
         { "$ref": "#/components/contentDescriptors/tracestate" }
       ],
-      "result": { "$ref": "#/components/contentDescriptors/queued" },
+      "result": { "$ref": "#/components/contentDescriptors/emitted" },
       "errors": [
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/QueueFull" },
@@ -55,7 +60,19 @@
             { "name": "machine", "value": "develop" },
             { "name": "body", "value": "Add a --verbose flag.\n" }
           ],
-          "result": { "name": "queued", "value": { "id": "20261205T060511.812166Z-611573" } }
+          "result": { "name": "emitted", "value": { "id": "20261205T060511.812166Z-611573" } }
+        },
+        {
+          "name": "a retry with a key already taken",
+          "params": [
+            { "name": "machine", "value": "develop" },
+            { "name": "body", "value": "Add a --verbose flag.\n" },
+            { "name": "idempotency_key", "value": "orders.42" }
+          ],
+          "result": {
+            "name": "emitted",
+            "value": { "id": "20261205T060511.812166Z-611573", "duplicate": true }
+          }
         }
       ]
     },
@@ -307,6 +324,25 @@
           "additionalProperties": false,
           "properties": {
             "machines": { "$ref": "#/components/schemas/CreditsByMachine" }
+          }
+        }
+      },
+      "emitted": {
+        "name": "emitted",
+        "description": "The new message's id, sent once it is on disk; or, with `duplicate: true`, the id of the message that took its `idempotency_key` within the last 24 hours, when nothing was queued.",
+        "schema": {
+          "type": "object",
+          "required": ["id"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6}$"
+            },
+            "duplicate": {
+              "const": true,
+              "description": "Present only when nothing was queued: `id` is the first message's."
+            }
           }
         }
       },

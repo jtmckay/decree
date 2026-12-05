@@ -15,6 +15,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+use crate::idempotency::{self, Keys};
 use crate::layout::INBOX_DIR;
 use crate::machine::LoadedMachine;
 use crate::message::{self, Message, MessageError};
@@ -24,6 +25,9 @@ use crate::message::{self, Message, MessageError};
 pub enum Admission {
     /// Queued in `inbox/` with this id.
     Queued(String),
+    /// Not queued: its `idempotency_key` was taken, within the last 24 hours, by the message
+    /// with this id (`crate::idempotency`).
+    Duplicate(String),
     /// Refused: `machine` has `queue: bound` and `waiting` messages already wait.
     Full {
         machine: String,
@@ -32,10 +36,38 @@ pub enum Admission {
     },
 }
 
-/// Queue `message` in `inbox/` (`message::queue`) unless its machine's queue is full. A
-/// reply, a message whose machine has no `queue`, or one naming no loaded machine is queued
-/// without a count: `decree check` (M2) and the claim deal with the last.
+/// Queue `message` in `inbox/` (`message::queue`) unless its `idempotency_key` was taken
+/// (`Admission::Duplicate`) or its machine's queue is full. A key is looked up first, so a
+/// retry of a message already queued gets its id even when the queue is full; a new key is
+/// recorded once the message is on disk, holding `keys/.lock` throughout, so two writers with
+/// one key queue once. A reply, a message whose machine has no `queue`, or one naming no
+/// loaded machine is queued without a count: `decree check` (M2) and the claim deal with the
+/// last.
 pub fn admit(
+    decree_dir: &Path,
+    machines: &BTreeMap<String, LoadedMachine>,
+    message: &mut Message,
+) -> Result<Admission, MessageError> {
+    let now = chrono::Utc::now();
+    let keyed = match idempotency::key_of(message) {
+        Some(key) => {
+            let keys = Keys::lock(decree_dir)?;
+            if let Some(first) = keys.get(key, now)? {
+                return Ok(Admission::Duplicate(first.id));
+            }
+            Some((keys, key.to_string()))
+        }
+        None => None,
+    };
+    let admitted = admit_unkeyed(decree_dir, machines, message)?;
+    if let (Admission::Queued(id), Some((keys, key))) = (&admitted, &keyed) {
+        keys.put(key, id, now)?;
+    }
+    Ok(admitted)
+}
+
+/// `admit` once the key, if any, is new.
+fn admit_unkeyed(
     decree_dir: &Path,
     machines: &BTreeMap<String, LoadedMachine>,
     message: &mut Message,
@@ -108,13 +140,18 @@ pub fn waiting(decree_dir: &Path) -> Result<BTreeMap<String, usize>, MessageErro
 /// The exclusive lock on `inbox/.<machine>.queue.lock`, waiting for it: held while one
 /// writer counts and writes. Dropping the file frees it, as does the process ending.
 fn lock(inbox: &Path, machine: &str) -> Result<File, MessageError> {
-    let path = inbox.join(format!(".{machine}.queue.lock"));
+    flock(&inbox.join(format!(".{machine}.queue.lock")))
+}
+
+/// An exclusive `flock` on the file at `path`, created if missing, waiting for it. Dropping
+/// the file frees it, as does the process ending.
+pub(crate) fn flock(path: &Path) -> Result<File, MessageError> {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .map_err(io_err(&path))?;
+        .open(path)
+        .map_err(io_err(path))?;
     loop {
         // SAFETY: flock on a descriptor this function owns; it reads no memory.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
@@ -123,7 +160,7 @@ fn lock(inbox: &Path, machine: &str) -> Result<File, MessageError> {
         }
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
-            return Err(io_err(&path)(err));
+            return Err(io_err(path)(err));
         }
     }
 }
@@ -191,6 +228,70 @@ mod tests {
             Admission::Queued(_)
         ));
         assert_eq!(waiting(tmp.path()).unwrap().get("m"), Some(&2));
+    }
+
+    #[test]
+    fn a_repeated_key_is_the_first_id_even_when_the_queue_is_full() {
+        let tmp = TempDir::new().unwrap();
+        let machines = machines("queue: 1\n");
+        let keyed = || {
+            let mut m = for_m();
+            m.set(idempotency::KEY, "k");
+            m
+        };
+        let Admission::Queued(first) = admit(tmp.path(), &machines, &mut keyed()).unwrap() else {
+            panic!("not queued");
+        };
+        assert_eq!(
+            admit(tmp.path(), &machines, &mut keyed()).unwrap(),
+            Admission::Duplicate(first.clone())
+        );
+        // Another key is refused by the full queue; nothing is recorded for it.
+        let mut other = for_m();
+        other.set(idempotency::KEY, "other");
+        assert!(matches!(
+            admit(tmp.path(), &machines, &mut other).unwrap(),
+            Admission::Full { .. }
+        ));
+        let keys = Keys::lock(tmp.path()).unwrap();
+        assert_eq!(keys.get("other", chrono::Utc::now()).unwrap(), None);
+        assert_eq!(
+            keys.get("k", chrono::Utc::now()).unwrap().unwrap().id,
+            first
+        );
+        assert_eq!(inbox_len(tmp.path()), 1);
+    }
+
+    #[test]
+    fn concurrent_writers_with_one_key_queue_once() {
+        let tmp = TempDir::new().unwrap();
+        let machines = machines("");
+        let results: Vec<Admission> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut m = for_m();
+                        m.set(idempotency::KEY, "same");
+                        admit(tmp.path(), &machines, &mut m).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let queued: Vec<_> = results
+            .iter()
+            .filter_map(|a| match a {
+                Admission::Queued(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(queued.len(), 1, "{results:?}");
+        for a in &results {
+            if let Admission::Duplicate(id) = a {
+                assert_eq!(id, &queued[0]);
+            }
+        }
+        assert_eq!(inbox_len(tmp.path()), 1);
     }
 
     #[test]

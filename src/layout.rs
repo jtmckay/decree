@@ -41,6 +41,10 @@ pub const ATTENTION_DIR: &str = "attention";
 /// runs). Derived from the runs' logs, and safe to delete.
 pub const OPEN_DIR: &str = "open";
 
+/// `.decree/keys/`: the idempotency keys messages were queued with, one file per key, kept
+/// 24 hours (docs/reference/messages.md, Retries).
+pub const KEYS_DIR: &str = "keys";
+
 /// `runs/<id>/hold`: written by a script (the built-in `keep`), it makes the run's
 /// attention file hold the queue (docs/reference/scripts.md, Run directory).
 pub const HOLD_FILE: &str = "hold";

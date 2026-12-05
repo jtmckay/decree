@@ -716,6 +716,7 @@ struct EmitParams {
     machine: Option<String>,
     params: Option<serde_json::Map<String, Value>>,
     body: Option<String>,
+    idempotency_key: Option<String>,
     traceparent: Option<String>,
     tracestate: Option<String>,
 }
@@ -828,20 +829,25 @@ fn dispatch(
                 None => serde_norway::Mapping::new(),
             };
             let project = state.project()?;
-            let id = emit::emit(
+            let emitted = emit::emit(
                 &project,
                 Emit {
                     input,
                     machine: p.machine.as_deref(),
                     params: Params::Values(values),
+                    idempotency_key: p.idempotency_key.as_deref(),
                     emitter: None,
                     parent: None,
                     traceparent: p.traceparent,
                     tracestate: p.tracestate,
                 },
             )?;
+            // A retry queued nothing: the sender acks it with the first message's id.
+            if emitted.duplicate {
+                return Ok(json!({ "id": emitted.id, "duplicate": true }));
+            }
             state.waker.wake();
-            Ok(json!({ "id": id }))
+            Ok(json!({ "id": emitted.id }))
         }
         "reply" => {
             let p: ReplyParams = params(raw)?;

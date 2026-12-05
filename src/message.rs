@@ -444,7 +444,10 @@ pub fn is_queued(decree_dir: &Path, file: &str) -> bool {
 /// in order of modification time, then name. Its `id`, `state`, `trigger` and `arrived_as`
 /// are dropped, `id` set first and `arrived_as` set to its name; then it is
 /// renamed to `inbox/<id>.md`.
-/// A file whose frontmatter does not parse is renamed unchanged. Only one process does
+/// A file whose frontmatter does not parse is renamed unchanged. A file with an
+/// `idempotency_key` no message has taken in 24 hours records it for its new id, holding
+/// `keys/.lock` (`idempotency`), so a later message with that key is a duplicate; one whose
+/// key was taken is renamed as any other, and its claim rejects it. Only one process does
 /// this at a time, holding `inbox/.lock`; while another holds it, nothing is renamed.
 /// Returns (old name, new name) for each file renamed.
 pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> {
@@ -474,14 +477,17 @@ pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> 
     }
     arrivals.sort();
     let mut renamed = Vec::new();
+    let mut keys: Option<crate::idempotency::Keys> = None;
     for (_, name) in arrivals {
         let path = inbox.join(&name);
         let id = new_id(decree_dir, |_| Ok(true))?;
         let target = inbox.join(format!("{id}.md"));
+        let mut key = None;
         // Rewritten in place first: a crash before the rename leaves a file that is not
         // queued, so the next pass gives it an id again.
         match Message::read(&path) {
             Ok(mut message) => {
+                key = crate::idempotency::key_of(&message).map(String::from);
                 let mut frontmatter = Mapping::new();
                 frontmatter.insert("id".into(), id.as_str().into());
                 frontmatter.insert(ARRIVED_AS.into(), name.as_str().into());
@@ -503,8 +509,19 @@ pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> 
         }
         match std::fs::rename(&path, &target) {
             Ok(()) => renamed.push((name, format!("{id}.md"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(io_err(&path)(e)),
+        }
+        if let Some(key) = key {
+            let held = match keys.take() {
+                Some(held) => held,
+                None => crate::idempotency::Keys::lock(decree_dir)?,
+            };
+            let now = Utc::now();
+            if held.get(&key, now)?.is_none() {
+                held.put(&key, &id, now)?;
+            }
+            keys = Some(held);
         }
     }
     Ok(renamed)
@@ -753,7 +770,7 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> MessageError + '_ {
     }
 }
 
-/// docs/reference/messages.md, Lifecycle step 3: the message names a machine (`machine`) that exists, and its `params` fit that machine's `data`.
+/// docs/reference/messages.md, Lifecycle step 3: the message names a machine (`machine`) that exists, its `params` fit that machine's `data`, and its `idempotency_key`, if any, is a key (`idempotency::problem`).
 /// `machine_ids` holds every machine, `machines` those that loaded; a machine that fails to
 /// load is reported on its own, so its `params` are not checked. Returns the machine name,
 /// or every error as `(file line, message)`.
@@ -772,10 +789,13 @@ pub fn validate(
     if !machine_ids.contains(name) {
         return Err(vec![(line, format!("unknown machine `{name}`"))]);
     }
-    let errors = machines
+    let mut errors = machines
         .get(name)
         .map(|m| check_params(msg, m))
         .unwrap_or_default();
+    if let Some(problem) = crate::idempotency::frontmatter_problem(msg) {
+        errors.push((msg.line_of(crate::idempotency::KEY), problem));
+    }
     if errors.is_empty() {
         Ok(name.to_string())
     } else {
@@ -1267,6 +1287,37 @@ mod tests {
             assert!(is_queued(&decree, name), "{name}");
         }
         assert!(arrive(&decree).unwrap().is_empty());
+    }
+
+    #[test]
+    fn arrive_records_a_new_key_for_the_new_id_and_keeps_a_taken_one() {
+        use crate::idempotency::Keys;
+        let dir = TempDir::new().unwrap();
+        let decree = inbox(
+            &dir,
+            "a.md",
+            "---\nmachine: x\nidempotency_key: k\n---\na\n",
+        );
+        inbox(
+            &dir,
+            "b.md",
+            "---\nmachine: x\nidempotency_key: k\n---\nb\n",
+        );
+        inbox(
+            &dir,
+            "r.md",
+            "---\nto: x.w1\nevent: go\nidempotency_key: r\n---\n",
+        );
+        set_mtime(&decree.join("inbox/a.md"), 1000);
+        set_mtime(&decree.join("inbox/b.md"), 2000);
+        let renamed = arrive(&decree).unwrap();
+        let first = renamed[0].1.strip_suffix(".md").unwrap();
+        assert_eq!(renamed[0].0, "a.md");
+        let keys = Keys::lock(&decree).unwrap();
+        // The first to arrive holds the key; the second is left for its claim to reject.
+        assert_eq!(keys.get("k", Utc::now()).unwrap().unwrap().id, first);
+        // A reply takes no key.
+        assert_eq!(keys.get("r", Utc::now()).unwrap(), None);
     }
 
     #[test]

@@ -5,6 +5,7 @@ schema/
 !.env.example
 attention/
 open/
+keys/
 process.log
 daemon.sock
 cache/

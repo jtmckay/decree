@@ -35,9 +35,20 @@ Queue a new message, as `decree emit` does, through the same function: the same 
 
 Either form may add `traceparent` and `tracestate` (W3C Trace Context), as a script's `TRACEPARENT` and `TRACESTATE`: the run joins that trace ([Traces](observability.md#traces)); an invalid `traceparent` is left out.
 
+Either form may add `idempotency_key`, the sender's name for the request, 1 to 255 printable ASCII characters, as `decree emit --idempotency-key` (over the frontmatter's): when a message took that key within the last 24 hours, nothing is queued, whatever this message says, and the result is the first message's id with `"duplicate": true`, even when the machine's queue is full ([Retries](messages.md#retries)). The sender acks it as it would have. A NATS sender gives its stream sequence or `Nats-Msg-Id`; an HTTP sender, the request's `Idempotency-Key` header. A new message's result has no `duplicate`.
+
 ```json
 {"jsonrpc":"2.0","id":1,"method":"emit","params":{"machine":"develop","params":{"rounds":2},"body":"Add a --verbose flag.\n"}}
 {"jsonrpc":"2.0","id":1,"result":{"id":"20261205T060511.812166Z-611573"}}
+```
+
+The same request with a key, sent twice (the sender saw no answer to the first):
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"emit","params":{"machine":"develop","body":"Add a --verbose flag.\n","idempotency_key":"orders.42"}}
+{"jsonrpc":"2.0","id":2,"result":{"id":"20261205T061502.004113Z-8a21c0"}}
+{"jsonrpc":"2.0","id":3,"method":"emit","params":{"machine":"develop","body":"Add a --verbose flag.\n","idempotency_key":"orders.42"}}
+{"jsonrpc":"2.0","id":3,"result":{"id":"20261205T061502.004113Z-8a21c0","duplicate":true}}
 ```
 
 The result is sent only after the message is on disk ([Durability](#durability)).
@@ -172,4 +183,4 @@ The spec's codes where one fits, and one of decree's in the implementation range
 
 ## Durability
 
-An `id` in a result means the message survives a crash, a power loss included. decree writes a queued message to `inbox/.<id>.md.tmp`, `fsync`s it, renames it to `inbox/<id>.md` and `fsync`s `inbox/`, as Maildir delivery and a database commit do, and only then answers. Until the answer, the sender owns the message: a connection that breaks before it may or may not have queued it, so a sender that must not lose a message sends it again, and one that must not run it twice checks first (`decree status`). Every path that queues a message (`decree emit`, `decree reply`, cron) writes it the same way.
+An `id` in a result means the message survives a crash, a power loss included. decree writes a queued message to `inbox/.<id>.md.tmp`, `fsync`s it, renames it to `inbox/<id>.md` and `fsync`s `inbox/`, as Maildir delivery and a database commit do, and only then answers. Until the answer, the sender owns the message: a connection that breaks before it may or may not have queued it, so a sender that must not lose a message sends it again, with the same `idempotency_key` so it is queued once ([Retries](messages.md#retries)). Every path that queues a message (`decree emit`, `decree reply`, cron) writes it the same way.

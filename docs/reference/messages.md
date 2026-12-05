@@ -55,6 +55,7 @@ The step assumed the existing warnings had rule ids; they had none, and the run 
 | `params` | map of string to string, int, number or bool | No | Author, `decree emit` | Sets the machine's `data` for this run, overriding defaults (like SCXML `<invoke><param>`). Each value must be of its entry's `type` (an int is a valid `number`) and, if the entry has an `enum`, one of its values. Unknown names, wrong types and values outside the `enum` fail validation, naming the param, the value and the allowed values. |
 | `traceparent` | string | No | decree, `decree emit`, any tool | W3C Trace Context `00-<trace id>-<parent span id>-<flags>`: the run joins that trace, its run span a child of that span. decree writes it for child runs, `decree emit` from the script's `TRACEPARENT`, and any tool may set it, such as a webhook relaying an upstream trace. An invalid one is ignored and the run starts a new trace ([Traces](observability.md#traces)). |
 | `tracestate` | string | No | decree, `decree emit`, any tool | W3C Trace Context vendor data, passed on unchanged beside a valid `traceparent`: to every script as `TRACESTATE`, to child runs and to emitted messages. |
+| `idempotency_key` | string | No | The sender: author, `decree emit --idempotency-key`, the socket's `emit`, any tool | The sender's name for this request, 1 to 255 printable ASCII characters. A message whose key a message took within the last 24 hours is not queued: the sender gets the first message's id ([Retries](#retries)). Kept in the message, so a run shows which request made it. Ignored on a reply. |
 | `to` | string | Reply messages only | Author, `decree reply`, any tool | The wait id (or run id) of a run paused in a `reply` state. Makes the message a reply, not a new run ([Replies](#replies)). |
 | `event` | string | Reply messages only | Author, `decree reply`, any tool | The event to deliver. |
 
@@ -152,6 +153,18 @@ decree emit < .decree/machines/app_develop/order/01-a.md
 ```
 
 or copy the file into `inbox/`. Either way the copy keeps its frontmatter and body, and gets decree's own `id`, `state` and `trigger` ([Lifecycle](#lifecycle) step 1), so it is a new run: the order file and `order.git.txt` are untouched. `decree emit --machine <m>` runs it on another machine, and `--param` overrides one param ([decree emit](cli.md)).
+
+## Retries
+
+A sender owns a message until decree answers with its id, then acks it upstream (a NATS JetStream ack, an HTTP 202). One that crashes or loses its connection in between sends the message again, and JetStream redelivers on its own when an ack is late. To queue such a message once, the sender names the request with `idempotency_key` ([Frontmatter keys](#frontmatter-keys)), from `decree emit --idempotency-key <key>` ([cli.md](cli.md)), the socket's `emit` param `idempotency_key` ([socket.md](socket.md#emit)), or the frontmatter; the flag or param overrides the frontmatter. This is the IETF `Idempotency-Key` HTTP header's and Stripe's behaviour ([D106](../decisions.md#d106-a-repeated-idempotency-key-returns-the-first-messages-id)):
+
+- **A repeated key returns the first message's id**, and queues nothing, whatever the second message says: `decree emit` prints the first id and exits 0, the socket answers `{ "id": "<first id>", "duplicate": true }`. So a sender that retries acks exactly as it would have. This holds even when the machine's `queue` is full ([Concurrency](machines.md#concurrency)): the retry takes no new place.
+- **One key names one request.** decree does not compare the second message with the first; a key reused for different content queues nothing. A NATS sender uses its stream sequence or `Nats-Msg-Id`, an HTTP sender the request's `Idempotency-Key` header.
+- **Keys are kept 24 hours** from the first message; after that a key is new again.
+- **Where they are kept:** `.decree/keys/`, one file per key, named by the SHA-256 of the key in hex, holding the first id and the time. The writer holds an `flock` on `keys/.lock` while it looks the key up, queues the message and records the key, so two concurrent emits with one key queue once. The writer deletes the expired files when it records a key. git ignores `keys/`; deleting it forgets every key.
+- **A file written straight into `inbox/`** with a new key records it as the file arrives ([Lifecycle](#lifecycle) step 1). One with a key an earlier message took becomes a failed run, `invalid_message` with ``duplicate idempotency_key; first queued as <id>``, whose file in `.decree/attention/` does not hold the queue, as a rejected reply's ([Replies](#replies) step 4).
+- **Replies take no key**: one wait takes one reply, and `decree reply` refuses a second, so a reply is already idempotent by its wait id. A reply's `idempotency_key` is ignored.
+- **A key that is not 1 to 255 printable ASCII characters** is refused by `decree emit` and the socket, and fails a message at its claim ([Lifecycle](#lifecycle) step 3), as an unknown param does; `decree check` reports it (M2, M3).
 
 ## Cron files
 

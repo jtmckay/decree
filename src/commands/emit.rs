@@ -1,5 +1,5 @@
-//! `decree emit [--machine <id>] [--param k=v]...` (docs/reference/cli.md): queue a new message
-//! in `inbox/` from stdin: a body, or a whole message whose frontmatter the flags override. Called by scripts: the emitting run
+//! `decree emit [--machine <id>] [--param k=v]... [--idempotency-key <key>]`
+//! (docs/reference/cli.md): queue a new message in `inbox/` from stdin: a body, or a whole message whose frontmatter the flags override. Called by scripts: the emitting run
 //! is named by `DECREE_MESSAGE_ID`, its state by `DECREE_MACHINE` and `DECREE_STATE`, and its
 //! span by `TRACEPARENT`.
 
@@ -13,6 +13,7 @@ use crate::cli::Format;
 use crate::commands::check::Project;
 use crate::commands::print_json;
 use crate::error::DecreeError;
+use crate::idempotency;
 use crate::layout::{DECREE_DIR, INBOX_DIR, MESSAGE_FILE, RUNS_DIR};
 use crate::machine::{DataType, LoadedMachine};
 use crate::message::{self, Message, MAX_DEPTH_VAR};
@@ -23,30 +24,33 @@ use crate::trace::{
 
 /// Run `decree emit`: read stdin as a message, check the emit against the emitting state's
 /// `emits`, `max_depth` and the target machine's `data`, then queue it (`emit`). Prints the
-/// new id; a machine whose `queue` is full refuses it (`DecreeError::QueueFull`).
+/// new id, or the first message's id when its `idempotency_key` was taken; a machine whose
+/// `queue` is full refuses it (`DecreeError::QueueFull`).
 pub fn run(
     project_root: &Path,
     machine: Option<&str>,
     params: &[String],
+    idempotency_key: Option<&str>,
     format: Format,
 ) -> Result<(), DecreeError> {
     let project = Project::load(project_root)?;
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    let id = emit(
+    let emitted = emit(
         &project,
         Emit {
             input: Input::Stdin(text),
             machine,
             params: Params::Flags(params),
+            idempotency_key,
             emitter: var("DECREE_MACHINE").zip(var("DECREE_STATE")),
             parent: var("DECREE_MESSAGE_ID"),
             traceparent: var(TRACEPARENT_ENV),
             tracestate: var(TRACESTATE_ENV),
         },
     )?;
-    print_queued(&id, format)
+    print_emitted(&project.decree_dir, &emitted, format)
 }
 
 /// What a message to queue is made from: `decree emit`'s stdin and environment, or the
@@ -56,6 +60,8 @@ pub(crate) struct Emit<'a> {
     /// `--machine`: overrides the frontmatter's.
     pub(crate) machine: Option<&'a str>,
     pub(crate) params: Params<'a>,
+    /// `--idempotency-key`: overrides the frontmatter's `idempotency_key`.
+    pub(crate) idempotency_key: Option<&'a str>,
     /// The emitting run's machine and state (`DECREE_MACHINE`, `DECREE_STATE`), whose
     /// `emits` must name the target. None when no run emits.
     pub(crate) emitter: Option<(String, String)>,
@@ -91,19 +97,37 @@ impl Params<'_> {
     }
 }
 
+/// What `emit` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Emitted {
+    /// The new message's id; when `duplicate`, the first message's with its key.
+    pub(crate) id: String,
+    /// Nothing was queued: the message's `idempotency_key` was taken within 24 hours.
+    pub(crate) duplicate: bool,
+}
+
 /// Check `e` as `decree emit` does and queue the message it makes (docs/reference/cli.md,
 /// emit): the one function `decree emit` and the socket's `emit` share. Stdin that starts
 /// with frontmatter is a whole message: its frontmatter, less the keys decree sets, is the
 /// new message's, and `machine` and `params` override it. Returns the new id, once the
 /// message is on disk (`message::queue`); a machine whose `queue` is full refuses it
-/// (`DecreeError::QueueFull`) and nothing is written.
-pub(crate) fn emit(project: &Project, e: Emit<'_>) -> Result<String, DecreeError> {
+/// (`DecreeError::QueueFull`) and nothing is written. A message whose `idempotency_key`
+/// (`--idempotency-key` over the frontmatter's) was taken within 24 hours is not queued,
+/// whatever it says: the first message's id is returned, `duplicate`, even when the queue
+/// is full (`admission::admit`).
+pub(crate) fn emit(project: &Project, e: Emit<'_>) -> Result<Emitted, DecreeError> {
     let max_depth = crate::commands::check::max_depth(project)?;
     let (mut message, from_stdin) = match e.input {
         Input::Stdin(text) => read_message(text)?,
         Input::Body(body) => (Message::new(body), false),
     };
     let machine = e.machine;
+    if let Some(key) = e.idempotency_key {
+        if let Some(problem) = idempotency::problem(key) {
+            return Err(DecreeError::Other(problem));
+        }
+        message.set(idempotency::KEY, key);
+    }
 
     // The machine: `--machine`, else the frontmatter's, checked as `decree check` does.
     if let Some(machine) = machine {
@@ -168,7 +192,14 @@ pub(crate) fn emit(project: &Project, e: Emit<'_>) -> Result<String, DecreeError
 
     // A full queue refuses the message and writes nothing (exit 75): the sender keeps it.
     match admission::admit(&project.decree_dir, &project.machines, &mut message)? {
-        Admission::Queued(id) => Ok(id),
+        Admission::Queued(id) => Ok(Emitted {
+            id,
+            duplicate: false,
+        }),
+        Admission::Duplicate(id) => Ok(Emitted {
+            id,
+            duplicate: true,
+        }),
         Admission::Full {
             machine,
             waiting,
@@ -235,7 +266,7 @@ fn invalid(errors: Vec<(usize, String)>, at_lines: bool) -> DecreeError {
 }
 
 /// Print the id of a message just queued in `inbox/`: alone as text, or as
-/// `{ "id", "path" }` (`emit` and `event`).
+/// `{ "id", "path" }` (`event`).
 pub(crate) fn print_queued(id: &str, format: Format) -> Result<(), DecreeError> {
     match format {
         Format::Text => {
@@ -246,6 +277,30 @@ pub(crate) fn print_queued(id: &str, format: Format) -> Result<(), DecreeError> 
             "id": id,
             "path": format!("{DECREE_DIR}/{INBOX_DIR}/{id}.md"),
         })),
+    }
+}
+
+/// Print what `emit` did: the id alone as text, or as `{ "id", "path" }`, with
+/// `"duplicate": true` when the message was a retry of the one with that id, whose `path` is
+/// where that message is now: `inbox/<id>.md` while queued, else its run's `message.md`.
+fn print_emitted(decree_dir: &Path, emitted: &Emitted, format: Format) -> Result<(), DecreeError> {
+    if !emitted.duplicate {
+        return print_queued(&emitted.id, format);
+    }
+    let id = &emitted.id;
+    match format {
+        Format::Text => {
+            println!("{id}");
+            Ok(())
+        }
+        Format::Json => {
+            let path = if decree_dir.join(INBOX_DIR).join(format!("{id}.md")).exists() {
+                format!("{DECREE_DIR}/{INBOX_DIR}/{id}.md")
+            } else {
+                format!("{DECREE_DIR}/{RUNS_DIR}/{id}/{MESSAGE_FILE}")
+            };
+            print_json(&serde_json::json!({ "id": id, "path": path, "duplicate": true }))
+        }
     }
 }
 

@@ -112,7 +112,7 @@ pub(crate) const RULES: [(&str, &str); 28] = [
     ),
     (
         "M2",
-        "Every `inbox/*.md` parses, names a known machine in `machine:` (or is a reply, with `to:`), and has valid `params` for that machine's `data`.",
+        "Every `inbox/*.md` parses, names a known machine in `machine:` (or is a reply, with `to:`), and has valid `params` for that machine's `data`, and an `idempotency_key`, if it has one, of 1 to 255 printable ASCII characters ([Retries](messages.md#retries)).",
     ),
     (
         "M3",

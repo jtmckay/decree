@@ -1020,6 +1020,15 @@ fn run_claim(
     if let Some(problem) = id_problem {
         return reject(ctx, &id, &name, &trigger, &file, &problem, true);
     }
+    // A retry of a message already queued with its `idempotency_key` (docs/reference/
+    // messages.md, Retries): failed, holding nothing, as a rejected reply.
+    let decree_dir = ctx.project_root.join(DECREE_DIR);
+    if let Some(first) =
+        crate::idempotency::duplicate_at_claim(&decree_dir, &message, &id, chrono::Utc::now())?
+    {
+        let reason = format!("duplicate idempotency_key; first queued as {first}");
+        return reject(ctx, &id, &name, &trigger, &file, &reason, true);
+    }
     if message.frontmatter.contains_key("to") {
         let reason = reply_problem.map_or_else(
             || "a reply (`to:`) was not delivered".to_string(),

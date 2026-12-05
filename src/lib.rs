@@ -12,6 +12,7 @@ pub(crate) mod events;
 pub(crate) mod filesystem;
 pub(crate) mod filter;
 pub(crate) mod graph;
+pub(crate) mod idempotency;
 pub(crate) mod interpreter;
 pub(crate) mod layout;
 pub(crate) mod machine;
@@ -21,6 +22,7 @@ pub(crate) mod open;
 pub(crate) mod plugin;
 pub(crate) mod reply;
 pub(crate) mod runtime;
+pub(crate) mod sha256;
 pub(crate) mod slots;
 pub(crate) mod socket;
 pub(crate) mod stream;
@@ -66,12 +68,19 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
         Command::Emit {
             machine,
             params,
+            idempotency_key,
             format,
         } => {
             let root = root()?;
             waking(
                 &root,
-                commands::emit::run(&root, machine.as_deref(), &params, format),
+                commands::emit::run(
+                    &root,
+                    machine.as_deref(),
+                    &params,
+                    idempotency_key.as_deref(),
+                    format,
+                ),
             )
         }
         Command::Reply {

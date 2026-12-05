@@ -195,6 +195,13 @@ pub(crate) fn fire_cron_jobs(
                 line(format!("decree daemon: {what}: {} -> {id}.md", cf.filename));
                 fired.push(cf);
             }
+            Ok(Admission::Duplicate(id)) => {
+                line(format!(
+                    "decree daemon: {what}: {}: its idempotency_key was queued as {id}; skipped",
+                    cf.filename
+                ));
+                fired.push(cf);
+            }
             Ok(Admission::Full { machine, .. }) => {
                 notice(format!(
                     "decree daemon: cron {}: machine `{machine}`'s queue is full; skipped",

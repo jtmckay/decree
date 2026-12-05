@@ -793,6 +793,93 @@ fn refused_emits_get_their_codes_and_queue_nothing() {
     assert_eq!(p.inbox(), before, "nothing was queued");
 }
 
+/// AC: two `emit`s with one `idempotency_key`, sent at once on two connections, repeated:
+/// both results carry the same id, exactly one has `duplicate: true`, and one message is
+/// queued for each key. Held, so the daemon claims nothing and `inbox/` holds what was queued.
+#[test]
+fn concurrent_emits_with_one_key_queue_once() {
+    let p = Project::new(100);
+    let out = p.cmd(&["pause"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let socket = p.socket();
+    for round in 0..10 {
+        let key = format!("k2.{round}");
+        let barrier = std::sync::Barrier::new(2);
+        let results: Vec<Value> = thread::scope(|s| {
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut client = Client::connect(&socket);
+                    let (barrier, key) = (&barrier, &key);
+                    s.spawn(move || {
+                        barrier.wait();
+                        client.ok(
+                            "emit",
+                            json!({ "machine": "gate", "body": "Once.\n", "idempotency_key": key }),
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results[0]["id"], results[1]["id"], "{results:?}");
+        let duplicates = results.iter().filter(|r| r["duplicate"] == true).count();
+        assert_eq!(duplicates, 1, "{results:?}");
+        let id = results[0]["id"].as_str().unwrap();
+        let queued: Vec<String> = p
+            .inbox()
+            .into_iter()
+            .filter(|name| {
+                fs::read_to_string(p.decree().join("inbox").join(name))
+                    .unwrap()
+                    .contains(&format!("idempotency_key: {key}\n"))
+            })
+            .collect();
+        assert_eq!(queued, [format!("{id}.md")], "round {round}");
+    }
+}
+
+/// AC: `queue: 1`, full with a message a key queued: its retry over the socket answers the
+/// first id with `duplicate: true`, not `-32001`; another message is still refused. A bad
+/// key is invalid params.
+#[test]
+fn a_retry_into_a_full_queue_is_the_first_id_not_a_refusal() {
+    let p = Project::new(1);
+    let out = p.cmd(&["pause"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let params = json!({ "machine": "gate", "body": "Hi.\n", "idempotency_key": "k5" });
+    let first = client.ok("emit", params.clone());
+    assert!(first.get("duplicate").is_none(), "{first}");
+    let retry = client.ok("emit", params);
+    assert_eq!(retry, json!({ "id": first["id"], "duplicate": true }));
+    // The whole-message form: the frontmatter's key, the same answer.
+    let retry = client.ok(
+        "emit",
+        json!({ "message": "---\nmachine: gate\nidempotency_key: k5\n---\nOther.\n" }),
+    );
+    assert_eq!(retry, json!({ "id": first["id"], "duplicate": true }));
+    client.refused(
+        "emit",
+        json!({ "machine": "gate", "idempotency_key": "k6" }),
+        -32001,
+    );
+    let error = client.refused(
+        "emit",
+        json!({ "machine": "gate", "idempotency_key": "" }),
+        -32602,
+    );
+    assert!(
+        error["data"]
+            .as_str()
+            .unwrap()
+            .contains("`idempotency_key` must be"),
+        "{error}"
+    );
+    assert_eq!(p.inbox().len(), 1);
+}
+
 /// AC: malformed JSON, a request without `jsonrpc: "2.0"` and an unknown method get
 /// `-32700`, `-32600` and `-32601`, and the connection stays usable. Batches and
 /// notifications are as the spec says.

@@ -302,7 +302,7 @@ decree never continues a run that was stopped by a signal or a crash: the run is
 
 ```text
 .decree/
-  .gitignore                      # inbox/, runs/, attention/, open/, what is installed in machines/, .env and other local files
+  .gitignore                      # inbox/, runs/, attention/, open/, keys/, what is installed in machines/, .env and other local files
   .env                            # KEY=value for every script; the process environment wins
   plugins/<name>.md               # one machine's folder as one file: machine, scripts, cron files, state and order seeds; committed
   machines/<name>/                # installed from plugins/ by `decree install`
@@ -317,6 +317,7 @@ decree never continues a run that was stopped by a signal or a crash: the run is
   runs/<id>/                      # one folder per run: message.md, events.jsonl, traces.jsonl, logs
   attention/<id>.md               # what needs a person, with the command that continues it
   open/<id>                        # empty: a run not yet finished, what a daemon pass reads; safe to delete
+  keys/<sha256>                    # an idempotency key a message was queued with, kept 24 hours
   schema/v1/                      # written by init and decree install; not committed
 ```
 
