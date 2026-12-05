@@ -64,11 +64,11 @@ Queue a reply to a waiting run, as `decree reply <to> <event> -m <note>` does, t
 
 ### `retry`
 
-Make an interrupted or finished run `pending` again, as `decree retry <id> [--state <s>]` does, through the same function ([Retry](cli.md#retry)). Params: `id`, optional `state`. Result `{}`.
+Make an interrupted or finished run `pending` again, as `decree retry <id> [--state <s>]` does, through the same function ([Retry](cli.md#retry)), redriving the parent runs that ended because of it. Params: `id`, optional `state`. Result `{ "redriven": [<id>…] }`: the parents redriven, each now waiting on the retried run (or on a run redriven with it) in its invoking state, nearest first; empty when none.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"retry","params":{"id":"20261205T060511.812166Z-611573","state":"implement"}}
-{"jsonrpc":"2.0","id":3,"result":{}}
+{"jsonrpc":"2.0","id":3,"result":{"redriven":["20261205T060502.117020Z-9d03aa"]}}
 ```
 
 ### `wake`

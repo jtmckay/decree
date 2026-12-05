@@ -724,7 +724,7 @@ fn reply_over_the_socket_continues_the_run_and_a_second_is_refused() {
 }
 
 /// `retry` over the socket makes a finished run `pending` and the daemon continues it at
-/// once; its result `{}` validates against `openrpc.json`. A second retry of the run while
+/// once; its result `{ "redriven": [] }` (it has no parent) validates against `openrpc.json`. A second retry of the run while
 /// it waits again is `-32602`, as `decree retry` refuses it.
 #[test]
 fn retry_over_the_socket_continues_a_finished_run_at_once() {
@@ -752,7 +752,7 @@ fn retry_over_the_socket_continues_a_finished_run_at_once() {
         .count();
 
     let result = client.ok("retry", json!({ "id": id, "state": "approval" }));
-    assert_eq!(result, json!({}));
+    assert_eq!(result, json!({ "redriven": [] }));
     assert!(
         within(WOKEN, || {
             let events = p.events(&id);
@@ -766,6 +766,71 @@ fn retry_over_the_socket_continues_a_finished_run_at_once() {
     assert!(
         error["data"].as_str().unwrap().contains("is waiting"),
         "{error}"
+    );
+}
+
+/// Invokes `kid`; its result is the parent's event.
+const MOM: &str = "\
+name: mom
+description: Invokes kid.
+initial: run
+states:
+  run:
+    invoke: { machine: { name: kid } }
+    transitions: { done: done, error: failed }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// One script, `work`, which fails until `fixed` exists in the project root.
+const KID: &str = "\
+name: kid
+description: Fails until fixed.
+initial: s
+states:
+  s:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// AC (B09): the socket's `retry` of a child whose parent ended `failed` with it redrives the
+/// parent: `redriven` names it, the result validates against `openrpc.json` (`ok` checks),
+/// and the parent then finishes in `done`.
+#[test]
+fn retry_over_the_socket_names_the_parent_it_redrove() {
+    let p = Project::new(5);
+    p.machine("mom", MOM, "#!/usr/bin/env bash\n");
+    p.machine(
+        "kid",
+        KID,
+        "#!/usr/bin/env bash\n[ -e \"$DECREE_PROJECT_ROOT/fixed\" ]\n",
+    );
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let mom = client.ok("emit", json!({ "machine": "mom" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        within(Duration::from_secs(20), || p.last_is(&mom, "run_finished")),
+        "run {mom} never finished: {:?}",
+        p.events(&mom)
+    );
+    let kid = p.children(&mom).pop().expect("mom started kid");
+    fs::write(p.tmp.path().join("fixed"), "").unwrap();
+
+    let result = client.ok("retry", json!({ "id": kid }));
+    assert_eq!(result, json!({ "redriven": [mom] }));
+    assert!(
+        within(Duration::from_secs(20), || {
+            p.events(&mom)
+                .last()
+                .is_some_and(|e| e["type"] == "run_finished" && e["state"] == "done")
+        }),
+        "run {mom} did not finish in done: {:?}",
+        p.events(&mom)
     );
 }
 

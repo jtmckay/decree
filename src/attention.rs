@@ -500,14 +500,20 @@ pub fn release_dropped_holds(
 
 /// Write or delete run `id`'s attention file for its status now, then do the same for each
 /// run above it, whose status may follow from it. The caller holds the run's lock, or knows no process is stepping it.
+///
+/// A finished run above it is left as it is: its own end recorded its file, and nothing a
+/// run below it does changes that, so a file a person deleted stays deleted.
 pub fn record(ctx: &Context, id: &str) -> Result<(), InterpreterError> {
     let mut next = Some(id.to_string());
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = next.take() {
+        let first = seen.is_empty();
         if !seen.insert(id.clone()) || !ctx.runs_dir().join(&id).is_dir() {
             break;
         }
-        record_one(ctx, &id)?;
+        if first || ctx.run_finished(&id)?.is_none() {
+            record_one(ctx, &id)?;
+        }
         let message = ctx.runs_dir().join(&id).join(MESSAGE_FILE);
         next = Message::read(&message)
             .ok()

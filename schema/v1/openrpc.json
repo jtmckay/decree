@@ -127,7 +127,19 @@
       ],
       "result": {
         "name": "retried",
-        "schema": { "type": "object", "additionalProperties": false }
+        "description": "The parent runs the retry redrove, nearest first: each had ended because of the retried run (or of a run it redrove) and waits on it again in its invoking state, as `decree retry` prints them. Empty when none.",
+        "schema": {
+          "type": "object",
+          "required": ["redriven"],
+          "additionalProperties": false,
+          "properties": {
+            "redriven": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "The ids of the parent runs redriven, nearest first."
+            }
+          }
+        }
       },
       "errors": [
         { "$ref": "#/components/errors/InvalidParams" },

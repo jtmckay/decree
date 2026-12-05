@@ -982,14 +982,15 @@ fn dispatch(
         "retry" => {
             let p: RetryParams = params(raw)?;
             let project = state.project()?;
-            crate::commands::retry::retry(
+            let retried = crate::commands::retry::retry(
                 &state.project_root,
                 &project,
                 &p.id,
                 p.state.as_deref(),
             )?;
             state.waker.wake();
-            Ok(json!({}))
+            let redriven: Vec<&str> = retried.redriven.iter().map(|r| r.id.as_str()).collect();
+            Ok(json!({ "redriven": redriven }))
         }
         "wake" => {
             state.waker.wake();
