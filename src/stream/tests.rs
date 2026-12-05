@@ -297,3 +297,82 @@ fn an_event_notification_carries_the_line_as_written() {
     assert_eq!(overflow["params"]["cursor"], "2026-01-01T00:00:00.000000Z");
     assert!(parse_cursor("yesterday").is_err());
 }
+
+/// AC: a client given cursor `C`, then a clock that steps back a minute: every event written
+/// after `C` was issued is replayed from `C`, none has a `ts` before `C`, and the feed said
+/// once that the clock is behind.
+#[test]
+fn a_clock_that_steps_back_never_stamps_an_event_before_an_issued_cursor() {
+    let p = Project::new();
+    p.run("r", "m", None);
+    p.append("r", "m", "transition");
+    let (sub, start) = p.feed.subscribe(None, None).unwrap();
+    let c = start.cursor;
+    // The mark was written before the cursor was handed out.
+    assert_eq!(mark(&p.decree), Some(c));
+    assert!(
+        crate::open::listed(&p.decree).unwrap() == ["r"],
+        "readers of open/ skip the mark"
+    );
+    p.feed.unsubscribe(&sub);
+
+    step_clock(&p.decree, TimeDelta::minutes(-1));
+    let first_new = p.dir("r").join(EVENTS_FILE);
+    let before = std::fs::read_to_string(&first_new).unwrap().lines().count();
+    for kind in ["script", "decision", "waiting"] {
+        p.append("r", "m", kind);
+        // Looks while the clock is behind: the cursor holds, and the notice is printed once.
+        p.feed.look_now().unwrap();
+    }
+    let (sub2, _) = p.feed.subscribe(None, None).unwrap();
+    p.append("r", "m", "run_finished");
+    p.feed.look_now().unwrap();
+    assert_eq!(p.feed.clock_notices(), 1);
+    assert_eq!(mark(&p.decree), Some(c), "the cursor never goes back");
+    p.feed.unsubscribe(&sub2);
+
+    let written: Vec<Value> = std::fs::read_to_string(&first_new)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let after_c: Vec<u64> = written[before..]
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert_eq!(after_c, [2, 3, 4, 5]);
+    for event in &written[before..] {
+        let ts = parse_cursor(event["ts"].as_str().unwrap()).unwrap();
+        assert!(ts >= c, "{event} is stamped before the cursor {c}");
+    }
+    let (_, start) = p.feed.subscribe(Some(c), None).unwrap();
+    let replayed: Vec<u64> = start
+        .replay
+        .iter()
+        .map(|n| seq_of(n).1)
+        .filter(|seq| *seq >= 2)
+        .collect();
+    assert_eq!(replayed, after_c);
+
+    // The clock catches up, and passes where it was (a whole second on: the test may run
+    // within one millisecond): the notice may come again at the next step back, not before.
+    step_clock(&p.decree, TimeDelta::minutes(1) + TimeDelta::seconds(1));
+    let (sub3, _) = p.feed.subscribe(None, None).unwrap();
+    assert!(mark(&p.decree).unwrap() > c);
+    p.feed.unsubscribe(&sub3);
+    assert_eq!(p.feed.clock_notices(), 1);
+}
+
+#[test]
+fn a_cursor_and_a_held_ts_are_whole_milliseconds() {
+    let t = parse_cursor("2026-01-01T00:00:00.123456Z").unwrap();
+    assert_eq!(cursor_text(floor_ms(t)), "2026-01-01T00:00:00.123000Z");
+    // A `ts` written at the mark is not below it.
+    let p = Project::new();
+    write_mark(&p.decree, floor_ms(t)).unwrap();
+    step_clock(&p.decree, TimeDelta::days(-3650));
+    assert_eq!(
+        crate::events::timestamp(stamp(&p.decree)),
+        "2026-01-01T00:00:00.123Z"
+    );
+}

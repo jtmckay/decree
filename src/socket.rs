@@ -28,8 +28,9 @@
 //! (`message::claim`), machine reloads and each daemon pass, the `--interval` backstop for
 //! other processes' changes. A look counts again only when `inbox/`'s listing or the machine
 //! files changed, so it costs one directory read and the machine files.
-//! The same thread has the event feed look for other processes' writes (`stream::Feed::look_now`)
-//! every `FEED_TICK` and at each nudge while a connection subscribes.
+//! At each nudge the same thread has the event feed look for other processes' writes
+//! (`stream::Feed::look_now`) while a connection subscribes: so at once on a `wake`, and at
+//! each pass, the daemon's `--interval`, otherwise. Neither ever looks on a timer of its own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -71,10 +72,6 @@ const MAX_LINE: u64 = 16 << 20;
 
 /// How often the accepting thread looks whether the daemon is ending.
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
-
-/// How often the monitor thread has the event feed look for other processes' writes
-/// (`stream`). The credits are never counted on this tick, only when a change is pushed.
-const FEED_TICK: Duration = Duration::from_millis(200);
 
 /// How soon a `credits` notification is tried again when its connection's writer was busy
 /// (the connection was answering a request).
@@ -540,22 +537,32 @@ fn credits(project: &Project, waiting: &BTreeMap<String, usize>) -> Credits {
 /// tell the watchers; a notification skipped for a busy writer is sent again after `RESEND`.
 /// It never counts on a timer: with watchers and nothing pushed, it does not read `inbox/`.
 /// A count that fails (an unreadable `inbox/`, a machine file that no longer loads) is tried
-/// again at the next nudge. Every `FEED_TICK`, and at each nudge, the event feed looks.
+/// again at the next nudge. At each nudge the event feed looks too, and only then: this
+/// process's own events reach it as they are appended (`stream::appended`).
 fn monitor(stop: &AtomicBool, state: &State) {
     // The credits last counted, while a watcher still has to be sent them.
     let mut unsent: Option<Credits> = None;
     while !stop.load(Ordering::Relaxed) {
-        let wait = if unsent.is_some() { RESEND } else { FEED_TICK };
         let nudged = {
             let nudged = lock(&state.nudged);
-            let (mut nudged, _) = state
-                .nudge
-                .wait_timeout_while(nudged, wait, |nudged| !*nudged)
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut nudged = if unsent.is_some() {
+                state
+                    .nudge
+                    .wait_timeout_while(nudged, RESEND, |nudged| !*nudged)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            } else {
+                state
+                    .nudge
+                    .wait_while(nudged, |nudged| !*nudged)
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
             std::mem::take(&mut *nudged)
         };
-        // A look that fails (an unreadable log) is tried again at the next.
-        let _ = state.feed.look_now();
+        if nudged {
+            // A look that fails (an unreadable log) is tried again at the next.
+            let _ = state.feed.look_now();
+        }
         if lock(&state.watchers).is_empty() {
             unsent = None;
             continue;
@@ -1323,6 +1330,84 @@ mod tests {
         reach(&mut reader, json!(2));
         assert!(looks() > before);
         pipeline.wait_all();
+    }
+
+    /// AC: a daemon at `--interval 1h` with a subscribed client, an open run and nothing
+    /// happening reads no run's log in a second; a `wake` has it look at once.
+    #[test]
+    fn an_idle_subscribed_feed_reads_no_log_until_woken() {
+        use crate::commands::process::Pipeline;
+        use crate::filter::Select;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let decree = root.join(DECREE_DIR);
+        let scripts = decree.join("machines/m/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(decree.join(INBOX_DIR)).unwrap();
+        std::fs::write(
+            decree.join("machines/m/machine.yml"),
+            "name: m\ndescription: d\ninitial: work\nstates:\n  \
+             work: { invoke: work, transitions: { done: done } }\n  done: { final: true }\n  \
+             failed: { final: true }\n",
+        )
+        .unwrap();
+        std::fs::write(scripts.join("work"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(scripts.join("work"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        // An open run, waiting: a look reads its log.
+        let id = "20260101T000000.000000Z-000000";
+        let run = decree.join("runs").join(id);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(
+            run.join("events.jsonl"),
+            "{\"seq\":1,\"type\":\"waiting\"}\n",
+        )
+        .unwrap();
+        crate::open::add(&decree, id).unwrap();
+        let project = Project::load(root).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pipeline = Pipeline::new(root, project, shutdown, "", &Select::default()).unwrap();
+        let listening = listen(root, pipeline.project(), pipeline.waker());
+        let server = listening.server.as_ref().expect("listening");
+        let reads = || server.state.feed.reads();
+
+        let stream = UnixStream::connect(path(root)).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events.subscribe\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert!(response["result"]["cursor"].is_string(), "{response}");
+
+        let before = reads();
+        assert!(before > 0, "the subscribe read the open run");
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(
+            reads(),
+            before,
+            "the feed read a log with nothing happening"
+        );
+
+        // Another process appends and wakes the daemon: the feed looks, and sends the line.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(run.join("events.jsonl"))
+            .unwrap()
+            .write_all(b"{\"seq\":2,\"type\":\"run_finished\"}\n")
+            .unwrap();
+        wake(root);
+        reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["params"]["event"]["seq"], 2, "{event}");
+        assert!(reads() > before);
     }
 
     #[test]

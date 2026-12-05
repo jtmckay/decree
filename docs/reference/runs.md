@@ -146,7 +146,7 @@ Every event carries these fields, so each line stands alone in a log pipeline:
 | --- | --- | --- |
 | `v` | int | Schema version, `1`. Added fields do not bump it; renamed or removed fields do. |
 | `seq` | int | 1, 2, 3, … per run, across all types. |
-| `ts` | string | RFC 3339 UTC with milliseconds, when the event was written. |
+| `ts` | string | RFC 3339 UTC with milliseconds, when the event was written: the clock, or, while the clock is behind the event stream's latest cursor (it stepped back), that cursor ([The cursor](socket.md#the-cursor)). |
 | `type` | string | `transition`, `script`, `decision`, `waiting`, `received`, `run_finished` or `interrupted`. |
 | `run_id` | string | The message `id`. |
 | `machine` | string | Machine name. |

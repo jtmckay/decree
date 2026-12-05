@@ -41,6 +41,8 @@ pub fn timestamp(t: chrono::DateTime<Utc>) -> String {
 pub struct EventLog {
     file: File,
     run_dir: PathBuf,
+    /// The project's `.decree/`, whose `open/.cursor` holds the stream's mark.
+    decree_dir: PathBuf,
     next_seq: u64,
     run_id: String,
     machine: String,
@@ -71,6 +73,11 @@ impl EventLog {
         Ok(EventLog {
             file,
             run_dir: run_dir.to_path_buf(),
+            decree_dir: run_dir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             next_seq: lines.len() as u64 + 1,
             run_id: run_id.to_string(),
             machine: machine.to_string(),
@@ -123,13 +130,19 @@ impl EventLog {
         let mut event = Map::new();
         event.insert("v".into(), json!(EVENTS_VERSION));
         event.insert("seq".into(), json!(seq));
-        event.insert("ts".into(), json!(timestamp(Utc::now())));
         event.insert("type".into(), json!(kind));
         event.insert("run_id".into(), json!(self.run_id));
         event.insert("machine".into(), json!(self.machine));
         event.insert("trigger".into(), json!(self.trigger));
         event.insert("trace_id".into(), json!(self.trace.trace_id));
         event.extend(fields);
+        // The time last, immediately before the write: the later of the clock and the event
+        // stream's mark, so no event written after a cursor was issued is stamped before it
+        // (`stream::stamp`). Nothing between it and the write waits on anything.
+        event.insert(
+            "ts".into(),
+            json!(timestamp(crate::stream::stamp(&self.decree_dir))),
+        );
         let mut line = serde_json::to_vec(&event).map_err(io::Error::other)?;
         line.push(b'\n');
         self.file.write_all(&line)?;

@@ -5,11 +5,12 @@
 //! **The feed.** While a connection subscribes, the feed follows the runs: for each run it
 //! keeps how far into its `events.jsonl` it has sent (a byte offset), and sends each whole line
 //! past it, once, in file (`seq`) order. Lines come to it two ways: `EventLog::append` in this
-//! process calls `appended` after each write; and a look (`Feed::look`), at each `wake` and
-//! every 200 ms, reads the new lines of the runs in `open/` and of the run folders created
-//! since the last look (another process's writes: `decree cancel`, `decree retry`, a second
-//! daemon). A run is forgotten once it has left `open/` and its last line, sent, is
-//! `run_finished`. With no subscriber the feed follows nothing.
+//! process calls `appended` after each write; and a look (`Feed::look`), when the daemon is
+//! nudged (at once on a `wake`, and at each pass, so at its `--interval`), reads the new lines
+//! of the runs in `open/` and of the run folders created since the last look (another
+//! process's writes: `decree cancel`, `decree retry`, a second daemon). There is no look on a
+//! timer of the feed's own. A run is forgotten once it has left `open/` and its last line,
+//! sent, is `run_finished`. With no subscriber the feed follows nothing.
 //!
 //! **The cursor** (D105) is a time, `C`, with this promise: every event whose `ts` is before
 //! `C` was sent on the connection before the notification carrying `C`. A look that starts
@@ -17,6 +18,11 @@
 //! `t - MARGIN`; `MARGIN` covers a writer's stamping `ts` before its line lands. Replay after
 //! `C` sends every event on disk whose `ts` is at least `C`, so it may repeat events near `C`
 //! and never skips one; a client dedupes by `(run, seq)`.
+//!
+//! **The clock may step back.** The cursor never does: the latest one issued, the mark, is
+//! written to `open/.cursor` before it is sent, and every writer of a log stamps `ts` as the
+//! later of the clock and the mark (`stamp`), so no event written after `C` was issued has a
+//! `ts` before it. A feed that finds the clock behind the mark says so once.
 //!
 //! **Slow clients** never slow a run: each subscription holds at most `BUFFER` notifications.
 //! One that falls behind further is ended with `events.overflow`, carrying the cursor of the
@@ -27,14 +33,15 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
 use serde_json::{json, Value};
 
 use crate::events::{self, Event, EVENTS_FILE};
-use crate::layout::{MESSAGE_FILE, RUNS_DIR};
+use crate::layout::{create_ignored_dir, MESSAGE_FILE, RUNS_DIR};
 use crate::message::Message;
 
 /// How many notifications a subscription holds for a client that is not reading: past it,
@@ -50,10 +57,69 @@ const MARGIN: TimeDelta = TimeDelta::seconds(5);
 /// for file systems whose times are coarse.
 const COARSE: Duration = Duration::from_secs(2);
 
+/// The mark, `open/.cursor`: the latest cursor the daemon has issued. A dot-file, which
+/// readers of `open/` skip.
+pub(crate) const MARK_FILE: &str = ".cursor";
+
 /// A lock, taken even if a thread panicked while it held it: every value behind one here
 /// is whole between statements.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The wall clock, as the project whose `.decree/` is `decree_dir` reads it. Tests step a
+/// project's clock (`step_clock`); nothing else changes it.
+pub(crate) fn now(decree_dir: &Path) -> DateTime<Utc> {
+    let now = Utc::now();
+    #[cfg(test)]
+    if let Some(step) = lock(&CLOCK_STEPS).get(decree_dir) {
+        return now + *step;
+    }
+    #[cfg(not(test))]
+    let _ = decree_dir;
+    now
+}
+
+/// The test seam for the clock: per project, so tests running beside it keep the real one.
+#[cfg(test)]
+static CLOCK_STEPS: Mutex<BTreeMap<PathBuf, TimeDelta>> = Mutex::new(BTreeMap::new());
+
+/// Move the project's clock by `step` (negative: back), as an NTP correction would.
+#[cfg(test)]
+pub(crate) fn step_clock(decree_dir: &Path, step: TimeDelta) {
+    *lock(&CLOCK_STEPS)
+        .entry(decree_dir.to_path_buf())
+        .or_insert(TimeDelta::zero()) += step;
+}
+
+/// The mark in `decree_dir/open/.cursor`, if there is one that parses.
+pub(crate) fn mark(decree_dir: &Path) -> Option<DateTime<Utc>> {
+    let text = std::fs::read_to_string(crate::open::dir(decree_dir).join(MARK_FILE)).ok()?;
+    parse_cursor(text.trim()).ok()
+}
+
+/// The `ts` for an event of the project whose `.decree/` is `decree_dir`, written next: the
+/// later of the clock and the mark, so that while the clock is behind the mark, `ts` holds
+/// at the mark. The mark is read first, then the clock, last before the line's write.
+pub(crate) fn stamp(decree_dir: &Path) -> DateTime<Utc> {
+    let mark = mark(decree_dir);
+    let now = now(decree_dir);
+    mark.map_or(now, |mark| now.max(mark))
+}
+
+/// Write the mark: `open/.cursor` holds `cursor`, whole (written beside it, then renamed).
+fn write_mark(decree_dir: &Path, cursor: DateTime<Utc>) -> io::Result<()> {
+    let dir = crate::open::dir(decree_dir);
+    create_ignored_dir(&dir)?;
+    let temp = dir.join(format!("{MARK_FILE}.{}", std::process::id()));
+    std::fs::write(&temp, format!("{}\n", cursor_text(cursor)))?;
+    std::fs::rename(&temp, dir.join(MARK_FILE))
+}
+
+/// `t` to the millisecond below: the precision of `ts`, so a `ts` held at a cursor is not
+/// written below it.
+fn floor_ms(t: DateTime<Utc>) -> DateTime<Utc> {
+    t.duration_trunc(TimeDelta::milliseconds(1)).unwrap_or(t)
 }
 
 /// A cursor's text: RFC 3339 UTC with microseconds. Opaque to a client.
@@ -240,6 +306,10 @@ pub(crate) struct Feed {
     decree_dir: PathBuf,
     runs_dir: PathBuf,
     inner: Mutex<Inner>,
+    /// How many times the feed read a run's log.
+    reads: AtomicU64,
+    /// How many times it printed that the clock is behind the mark.
+    clock_notices: AtomicU64,
 }
 
 #[derive(Default)]
@@ -247,8 +317,10 @@ struct Inner {
     subscriptions: Vec<Arc<Subscription>>,
     /// The runs followed, while there is a subscription.
     following: Option<Following>,
-    /// The cursor now: every event with an earlier `ts` has been sent.
+    /// The cursor now, and the mark: every event with an earlier `ts` has been sent.
     cursor: Option<DateTime<Utc>>,
+    /// The clock was behind the mark at the last look, and that was printed.
+    behind: bool,
 }
 
 struct Following {
@@ -285,10 +357,84 @@ impl Feed {
         let feed = Arc::new(Feed {
             decree_dir: decree_dir.to_path_buf(),
             runs_dir: decree_dir.join(RUNS_DIR),
-            inner: Mutex::new(Inner::default()),
+            // The cursor never goes back, across daemons either.
+            inner: Mutex::new(Inner {
+                cursor: mark(decree_dir),
+                ..Inner::default()
+            }),
+            reads: AtomicU64::new(0),
+            clock_notices: AtomicU64::new(0),
         });
         lock(&FEEDS).push(Arc::downgrade(&feed));
         feed
+    }
+
+    /// How many times the feed has read a run's log.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// How many times it has printed that the clock is behind the mark.
+    #[cfg(test)]
+    pub(crate) fn clock_notices(&self) -> u64 {
+        self.clock_notices.load(Ordering::Relaxed)
+    }
+
+    /// `read_lines`, counted.
+    fn read(&self, run_dir: &Path, offset: u64) -> io::Result<Vec<Line>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        read_lines(run_dir, offset)
+    }
+
+    /// `tail`, counted.
+    fn tail(&self, run_dir: &Path, from: impl Fn(&Event) -> bool) -> io::Result<(u64, bool)> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        tail(run_dir, from)
+    }
+
+    /// `root_machine`, counted: it reads the logs of the run's chain.
+    fn root_machine(&self, id: &str) -> Option<Arc<str>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        root_machine(&self.runs_dir, id)
+    }
+
+    /// Bring the cursor up to a look that started at `started` (by this project's clock),
+    /// writing the mark before the cursor can be sent. A clock behind the mark holds the
+    /// cursor, and is printed once until it catches up.
+    fn advance(&self, inner: &mut Inner, started: DateTime<Utc>) -> io::Result<()> {
+        self.check_clock(inner, started);
+        let cursor = floor_ms(started - MARGIN);
+        let cursor = inner.cursor.map_or(cursor, |c| c.max(cursor));
+        // Written again if `open/` was deleted meanwhile, so the writers still hold to it.
+        if inner.cursor != Some(cursor) || mark(&self.decree_dir) != Some(cursor) {
+            write_mark(&self.decree_dir, cursor)?;
+        }
+        inner.cursor = Some(cursor);
+        Ok(())
+    }
+
+    /// Print, once until it catches up, that the clock (`now`) is behind the mark.
+    fn check_clock(&self, inner: &mut Inner, now: DateTime<Utc>) {
+        let Some(mark) = inner.cursor else { return };
+        let behind = now < mark;
+        if behind && !inner.behind {
+            let by = (mark - now).to_std().unwrap_or_default();
+            self.clock_notices.fetch_add(1, Ordering::Relaxed);
+            crate::commands::report::notice(format!(
+                "decree daemon: the clock is behind the event cursor by {}; event times are \
+                 held at the cursor until it catches up",
+                crate::console::duration(by)
+            ));
+        }
+        inner.behind = behind;
+    }
+
+    /// The cursor now: the last one issued, or, before any, the clock less `MARGIN`.
+    fn cursor(&self, inner: &Inner) -> DateTime<Utc> {
+        inner
+            .cursor
+            .unwrap_or_else(|| floor_ms(now(&self.decree_dir) - MARGIN))
     }
 
     /// Whether `runs_dir` is this feed's `runs/`.
@@ -332,7 +478,7 @@ impl Feed {
                 self.begin(&mut inner)?;
             }
             inner.subscriptions.push(Arc::clone(&subscription));
-            inner.cursor.unwrap_or_else(|| Utc::now() - MARGIN)
+            self.cursor(&inner)
         };
         let start = match after {
             None => Start {
@@ -366,7 +512,7 @@ impl Feed {
 
     /// The first subscriber: follow the open runs from their ends, and know every run folder.
     fn begin(&self, inner: &mut Inner) -> io::Result<()> {
-        let started = Utc::now();
+        let started = now(&self.decree_dir);
         let mut following = Following {
             runs: BTreeMap::new(),
             known: BTreeSet::new(),
@@ -374,12 +520,11 @@ impl Feed {
         };
         self.list(&mut following, false)?;
         for id in crate::open::listed(&self.decree_dir)? {
-            let end = tail(&self.runs_dir.join(&id), |_| true)?;
+            let end = self.tail(&self.runs_dir.join(&id), |_| true)?;
             following.runs.insert(id, Followed::at(end));
         }
         inner.following = Some(following);
-        advance(inner, started);
-        Ok(())
+        self.advance(inner, started)
     }
 
     /// List `runs/` if it changed since the last listing. With `follow`, a run folder that is
@@ -409,18 +554,20 @@ impl Feed {
         Ok(())
     }
 
-    /// Look now (at a `wake` and every tick): send the new lines of every run another process
-    /// may have appended to, and bring the cursor up to this look.
+    /// Look now (when the daemon is nudged: a `wake`, a pass): send the new lines of every
+    /// run another process may have appended to, and bring the cursor up to this look.
     pub(crate) fn look_now(&self) -> io::Result<()> {
         let mut inner = lock(&self.inner);
         if inner.following.is_none() {
+            // Nothing to read; a mark from an earlier daemon still holds the writers' times.
+            self.check_clock(&mut inner, now(&self.decree_dir));
             return Ok(());
         }
         self.look(&mut inner)
     }
 
     fn look(&self, inner: &mut Inner) -> io::Result<()> {
-        let started = Utc::now();
+        let started = now(&self.decree_dir);
         let Some(mut following) = inner.following.take() else {
             return Ok(());
         };
@@ -430,8 +577,7 @@ impl Feed {
             inner.following = Some(following);
         }
         result?;
-        advance(inner, started);
-        Ok(())
+        self.advance(inner, started)
     }
 
     fn look_at(&self, inner: &mut Inner, following: &mut Following) -> io::Result<()> {
@@ -458,7 +604,7 @@ impl Feed {
     /// as only `decree retry` appends after one; a new run from its first line.
     fn start_following(&self, following: &mut Following, id: &str, known: bool) -> io::Result<()> {
         let at = if known {
-            tail(&self.runs_dir.join(id), |e| {
+            self.tail(&self.runs_dir.join(id), |e| {
                 events::is_type(e, "run_finished")
             })?
         } else {
@@ -502,7 +648,7 @@ impl Feed {
         let Some(followed) = following.runs.get_mut(id) else {
             return Ok((false, false));
         };
-        let lines = match read_lines(&dir, followed.offset) {
+        let lines = match self.read(&dir, followed.offset) {
             Ok(lines) => lines,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok((false, !dir.is_dir()));
@@ -514,9 +660,9 @@ impl Feed {
         }
         let root = followed
             .root
-            .get_or_insert_with(|| root_machine(&self.runs_dir, id))
+            .get_or_insert_with(|| self.root_machine(id))
             .clone();
-        let cursor = inner.cursor.unwrap_or_else(|| Utc::now() - MARGIN);
+        let cursor = self.cursor(inner);
         let run: Arc<str> = Arc::from(id);
         for line in lines {
             followed.offset = line.end;
@@ -560,6 +706,7 @@ impl Feed {
         let mut replayed = HashMap::new();
         for id in crate::message::run_ids(&self.runs_dir)? {
             let dir = self.runs_dir.join(&id);
+            self.reads.fetch_add(2, Ordering::Relaxed);
             if truncated {
                 let first = events::first_event(&dir).ok().flatten();
                 if first.as_ref().and_then(ts_of).is_some_and(|ts| ts <= after) {
@@ -575,14 +722,14 @@ impl Feed {
             if !open.contains(&id) && !recent {
                 continue;
             }
-            let lines = match read_lines(&dir, 0) {
+            let lines = match self.read(&dir, 0) {
                 Ok(lines) => lines,
                 // Pruned meanwhile.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
             let run: Arc<str> = Arc::from(id.as_str());
-            let root = root_machine(&self.runs_dir, &id);
+            let root = self.root_machine(&id);
             let mut end = 0;
             for line in lines {
                 end = line.end;
@@ -617,12 +764,6 @@ impl Feed {
             replayed,
         })
     }
-}
-
-/// Bring the cursor up to a look that started at `started`.
-fn advance(inner: &mut Inner, started: DateTime<Utc>) {
-    let cursor = started - MARGIN;
-    inner.cursor = Some(inner.cursor.map_or(cursor, |c| c.max(cursor)));
 }
 
 /// Order replayed notes: each run's in file order, runs interleaved by time (each note's key
