@@ -103,28 +103,28 @@ pub fn state_dir(project_root: &Path, machine: &str) -> PathBuf {
 pub const SELF_IGNORE: &str =
     "# Written by decree: git ignores this folder and everything in it.\n*\n";
 
-/// Create `dir` (and its parents) if missing, and write `dir/.gitignore` holding
-/// `SELF_IGNORE` if that file is missing: every folder decree adds under `.decree/` after
-/// 0.6 (`open/`, `keys/`) is made through here, so a project whose `.decree/.gitignore`
-/// predates it needs no edit. An existing `.gitignore` is left as it is.
+/// Create `dir` (and its parents) if missing; when this call creates `dir`, write
+/// `dir/.gitignore` holding `SELF_IGNORE` into it. Every folder decree adds under `.decree/`
+/// that git must not see (`open/`, `keys/`) is made through here, so `.decree/.gitignore`
+/// need not list it. A folder that already exists is left as it is: no released decree made
+/// one of these folders without its `.gitignore`, so there is nothing to repair.
 pub fn create_ignored_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    ignore_itself(dir)
-}
-
-/// Write `dir/.gitignore` holding `SELF_IGNORE` if it is missing; `dir` must exist.
-pub fn ignore_itself(dir: &Path) -> io::Result<()> {
-    let path = dir.join(GITIGNORE_FILE);
-    if path.exists() {
-        return Ok(());
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        // Already there, or another process created it first and writes the file.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        Err(e) => return Err(e),
     }
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(dir.join(GITIGNORE_FILE))
     {
         Ok(mut file) => io::Write::write_all(&mut file, SELF_IGNORE.as_bytes()),
-        // Another process wrote it first.
+        // Something wrote one between the two calls; it is kept.
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
@@ -151,8 +151,19 @@ mod tests {
     }
 
     #[test]
-    fn ignore_itself_needs_the_folder() {
+    fn create_ignored_dir_writes_nothing_into_a_folder_that_exists() {
         let tmp = TempDir::new().unwrap();
-        assert!(ignore_itself(&tmp.path().join("missing")).is_err());
+        let dir = tmp.path().join("keys");
+        std::fs::create_dir(&dir).unwrap();
+        create_ignored_dir(&dir).unwrap();
+        assert!(!dir.join(GITIGNORE_FILE).exists());
+    }
+
+    #[test]
+    fn create_ignored_dir_refuses_a_file_in_its_place() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("open");
+        std::fs::write(&dir, "").unwrap();
+        assert!(create_ignored_dir(&dir).is_err());
     }
 }

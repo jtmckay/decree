@@ -41,7 +41,7 @@ use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
 use serde_json::{json, Value};
 
 use crate::events::{self, Event, EVENTS_FILE};
-use crate::layout::{create_ignored_dir, MESSAGE_FILE, RUNS_DIR};
+use crate::layout::{MESSAGE_FILE, RUNS_DIR};
 use crate::message::Message;
 
 /// How many notifications a subscription holds for a client that is not reading: past it,
@@ -109,8 +109,7 @@ pub(crate) fn stamp(decree_dir: &Path) -> DateTime<Utc> {
 
 /// Write the mark: `open/.cursor` holds `cursor`, whole (written beside it, then renamed).
 fn write_mark(decree_dir: &Path, cursor: DateTime<Utc>) -> io::Result<()> {
-    let dir = crate::open::dir(decree_dir);
-    create_ignored_dir(&dir)?;
+    let dir = crate::open::create(decree_dir)?;
     let temp = dir.join(format!("{MARK_FILE}.{}", std::process::id()));
     std::fs::write(&temp, format!("{}\n", cursor_text(cursor)))?;
     std::fs::rename(&temp, dir.join(MARK_FILE))
