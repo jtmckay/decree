@@ -6,6 +6,7 @@ Changes to the schemas in this folder. Within `v1` changes are additive only, bu
 
 ### Added
 
+- `openrpc.json`: the methods `credits` and `credits.watch`, and the `credits` notification under `x-notifications` (`{ machines, removed? }`), with `components.schemas.CreditsByMachine` ([socket.md](../../docs/reference/socket.md#credits)).
 - `openrpc.json`: the daemon socket's methods (`emit`, `reply`, `retry`, `wake`), their params, results and error codes, in OpenRPC 1.3 ([socket.md](../../docs/reference/socket.md)).
 - `machine.schema.json`: root `queue`, how many of the machine's messages may wait in inbox/ (as RabbitMQ's `x-max-length`); `cli/check.schema.json`: the rule `V22`; `cli/status.schema.json`: `queued.bounded`, each bounded machine's `waiting` and `queue`.
 - `events.schema.json`: a child `waiting` event's `message`, the file a `machine: { message }` invoke runs; such a child is its own root run.

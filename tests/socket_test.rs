@@ -2,8 +2,9 @@
 //! object per line. A message queued over it, or by `decree emit` (which sends `wake`), starts
 //! its run at once, not at the next poll; `reply` continues a waiting run; refusals carry the
 //! spec's codes and decree's `-32001`; one daemon owns the socket and a stale one is replaced.
-//! Every result is validated against `schema/v1/openrpc.json`. Each daemon polls every hour,
-//! so a run that starts within a second was woken.
+//! Every result, and every `credits` notification, is validated against
+//! `schema/v1/openrpc.json`. Each daemon polls every hour, so a run that starts within a
+//! second was woken, and a notification within a second was sent by the credits monitor.
 
 use serde_json::{json, Value};
 use std::fs;
@@ -40,6 +41,36 @@ states:
   failed: { final: true }
 ";
 
+/// Has no `queue`: no bound, so no credits.
+const FREE: &str = "\
+name: free
+description: Has no queue bound.
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// Holds its one slot until a `release` file appears in the project root, which it takes;
+/// at most 2 of its messages wait.
+const BUSY: &str = "\
+name: busy
+description: Works until released.
+queue: 2
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+const BUSY_WORK: &str = "#!/usr/bin/env bash\nuntil rm release 2>/dev/null; do sleep 0.02; done\n";
+
 /// How long a woken run may take to start: well before the hour-long poll.
 const WOKEN: Duration = Duration::from_secs(1);
 
@@ -67,6 +98,13 @@ impl Project {
 
     fn decree(&self) -> PathBuf {
         self.tmp.path().join(".decree")
+    }
+
+    /// Add machine `name` from `text`, with a script `work` of `script`.
+    fn machine(&self, name: &str, text: &str, script: &str) {
+        let dir = self.decree().join("machines").join(name);
+        common::write_file(&dir.join("machine.yml"), text);
+        write_script(&dir.join("scripts/work"), script);
     }
 
     fn socket(&self) -> PathBuf {
@@ -217,6 +255,46 @@ impl Client {
         result
     }
 
+    /// The next line, which must be a `credits` notification within `limit`; its params,
+    /// validated against the OpenRPC document. `None` if none came.
+    fn credits(&mut self, limit: Duration) -> Option<Value> {
+        self.reader.get_ref().set_read_timeout(Some(limit)).unwrap();
+        let mut back = String::new();
+        let read = self.reader.read_line(&mut back);
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        match read {
+            Ok(n) if n > 0 => {}
+            _ => {
+                assert!(back.is_empty(), "a partial line: {back:?}");
+                return None;
+            }
+        }
+        let notification: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(notification["jsonrpc"], "2.0", "{notification}");
+        assert_eq!(notification["method"], "credits", "{notification}");
+        assert!(notification.get("id").is_none(), "{notification}");
+        assert_valid_notification("credits", &notification["params"]);
+        Some(notification["params"].clone())
+    }
+
+    /// Read `credits` notifications until `machine`'s credits are `value`, each within
+    /// `limit` of the one before; the time that took. Each value on the way is one the
+    /// credits passed through (changes may be coalesced).
+    fn credits_reach(&mut self, machine: &str, value: Value, limit: Duration) -> Duration {
+        let start = Instant::now();
+        loop {
+            let params = self
+                .credits(limit)
+                .unwrap_or_else(|| panic!("no notification of `{machine}` reaching {value}"));
+            if params["machines"].get(machine) == Some(&value) {
+                return start.elapsed();
+            }
+        }
+    }
+
     /// `call`, which must fail with `code`; its error.
     fn refused(&mut self, method: &str, params: Value, code: i64) -> Value {
         let response = self.call(method, params);
@@ -249,19 +327,70 @@ fn method<'a>(doc: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("openrpc.json has no method `{name}`"))
 }
 
+/// `schema` with each `$ref` into the OpenRPC document (`#/components/schemas/...`)
+/// replaced by what it points at, so it validates on its own.
+fn inline(doc: &Value, schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => match map.get("$ref").and_then(Value::as_str) {
+            Some(pointer) => inline(doc, doc.pointer(pointer.trim_start_matches('#')).unwrap()),
+            None => Value::Object(
+                map.iter()
+                    .map(|(k, v)| (k.clone(), inline(doc, v)))
+                    .collect(),
+            ),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(|v| inline(doc, v)).collect()),
+        other => other.clone(),
+    }
+}
+
+/// `value` is valid against `schema`, a schema in the OpenRPC document.
+fn assert_valid(what: &str, doc: &Value, schema: &Value, value: &Value) {
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&inline(doc, schema))
+        .unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(value)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{what}: {value}: {errors:?}");
+}
+
 /// `result` is valid against method `name`'s result schema in `schema/v1/openrpc.json`.
 fn assert_valid_result(name: &str, result: &Value) {
     let doc = openrpc();
     let descriptor = resolve(&doc, &method(&doc, name)["result"]);
-    let validator = jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .build(&descriptor["schema"])
-        .unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(result)
-        .map(|e| e.to_string())
-        .collect();
-    assert!(errors.is_empty(), "{name}: {result}: {errors:?}");
+    assert_valid(name, &doc, &descriptor["schema"], result);
+}
+
+/// `params` are valid against the by-name params of notification `name` (the document's
+/// `x-notifications`): each param's schema, the required ones present, no other.
+fn assert_valid_notification(name: &str, params: &Value) {
+    let doc = openrpc();
+    let notification = doc["x-notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == name)
+        .unwrap_or_else(|| panic!("openrpc.json has no notification `{name}`"));
+    let mut properties = serde_json::Map::new();
+    let mut required = Vec::new();
+    for param in notification["params"].as_array().unwrap() {
+        let param = resolve(&doc, param);
+        let key = param["name"].as_str().unwrap().to_string();
+        if param["required"] == true {
+            required.push(json!(key));
+        }
+        properties.insert(key, param["schema"].clone());
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    });
+    assert_valid(name, &doc, &schema, params);
 }
 
 /// Method `name` documents error `code` (the spec's own codes need not be listed).
@@ -712,4 +841,117 @@ fn a_filtered_daemon_leaves_a_message_not_its_own_queued() {
     assert_eq!(client.ok("wake", json!({})), json!({}));
     thread::sleep(Duration::from_millis(300));
     assert_eq!(p.inbox(), [format!("{id}.md")]);
+}
+
+/// AC: `credits` gives a machine with `queue: 3` and one message waiting `2`, and one without
+/// `queue` `null`; it names only the machines asked for; an unknown machine is `-32602`.
+#[test]
+fn credits_are_the_queue_less_what_waits_and_null_without_one() {
+    let p = Project::new(3);
+    p.machine("free", FREE, "#!/usr/bin/env bash\n");
+    // gate's message stays waiting: this daemon does not run gate.
+    let _daemon = p.daemon(&["--interval", "1h", "--exclude-machine", "gate"]);
+    let mut client = Client::connect(&p.socket());
+    assert_eq!(
+        client.ok("credits", json!({})),
+        json!({ "machines": { "free": null, "gate": 3 } })
+    );
+    client.ok("emit", json!({ "machine": "gate" }));
+    assert_eq!(
+        client.ok("credits", json!({})),
+        json!({ "machines": { "free": null, "gate": 2 } })
+    );
+    assert_eq!(
+        client.ok("credits", json!({ "machines": ["gate"] })),
+        json!({ "machines": { "gate": 2 } })
+    );
+    for method in ["credits", "credits.watch"] {
+        let error = client.refused(method, json!({ "machines": ["nope"] }), -32602);
+        assert_eq!(error["data"], "unknown machine `nope`");
+        client.refused(method, json!({ "machine": "gate" }), -32602);
+    }
+}
+
+/// AC: a client watching a machine with `queue: 2` whose slot is busy hears its credits
+/// reach `0` as two messages are emitted over the socket, then `1` when the busy run
+/// finishes and one is claimed, then `0` again when `decree emit` from a shell queues one;
+/// each within a second.
+#[test]
+fn a_watcher_hears_credits_fall_and_rise_within_a_second() {
+    let p = Project::new(5);
+    p.machine("busy", BUSY, BUSY_WORK);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+    let first = sender.ok("emit", json!({ "machine": "busy" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        within(Duration::from_secs(20), || p
+            .decree()
+            .join("runs")
+            .join(&first)
+            .join("events.jsonl")
+            .exists()
+            && p.inbox().is_empty()),
+        "busy's first run did not start"
+    );
+
+    let mut watcher = Client::connect(&p.socket());
+    assert_eq!(
+        watcher.ok("credits.watch", json!({ "machines": ["busy"] })),
+        json!({ "machines": { "busy": 2 } })
+    );
+    for _ in 0..2 {
+        sender.ok("emit", json!({ "machine": "busy" }));
+    }
+    let took = watcher.credits_reach("busy", json!(0), WOKEN);
+    assert!(took < WOKEN, "{took:?}");
+    // A sender within its credits is refused once none are left: the count is the rule.
+    sender.refused("emit", json!({ "machine": "busy" }), -32001);
+    assert!(watcher.credits(Duration::from_millis(300)).is_none());
+
+    // The busy run finishes; the next message is claimed into the freed slot.
+    fs::write(p.tmp.path().join("release"), "").unwrap();
+    let took = watcher.credits_reach("busy", json!(1), WOKEN);
+    assert!(took < WOKEN, "{took:?}");
+
+    // `decree emit` from a shell: the daemon hears its `wake`, and the watcher the drop.
+    let out = p
+        .cmd(&["emit", "--machine", "busy"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let took = watcher.credits_reach("busy", json!(0), WOKEN);
+    assert!(took < WOKEN, "{took:?}");
+    // Let the runs end, so the daemon stops at once.
+    fs::write(p.tmp.path().join("release"), "").unwrap();
+}
+
+/// AC: a watcher hears a machine's `queue` edited from 2 to 5 once the daemon reloads it,
+/// a machine added (with `null`, no bound), and one removed (listed in `removed`).
+#[test]
+fn a_watcher_hears_a_reloaded_queue_and_machines_added_and_removed() {
+    let p = Project::new(2);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut watcher = Client::connect(&p.socket());
+    assert_eq!(
+        watcher.ok("credits.watch", json!({})),
+        json!({ "machines": { "gate": 2 } })
+    );
+    let gate = p.decree().join("machines/gate/machine.yml");
+    common::write_file(&gate, GATE.replace("QUEUE", "5"));
+    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    assert_eq!(params, json!({ "machines": { "gate": 5 } }));
+
+    p.machine("free", FREE, "#!/usr/bin/env bash\n");
+    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    assert_eq!(params, json!({ "machines": { "free": null } }));
+
+    fs::remove_dir_all(p.decree().join("machines/free")).unwrap();
+    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    assert_eq!(params, json!({ "machines": {}, "removed": ["free"] }));
+    // Nothing changed since: nothing is sent.
+    assert!(watcher.credits(Duration::from_millis(500)).is_none());
 }

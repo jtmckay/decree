@@ -19,7 +19,8 @@ Connecting is the same power as writing a message to `inbox/`, and no more. The 
 
 - One JSON value per line, UTF-8, ended by `\n`; a value never holds a raw newline (JSON escapes them). A `\r` before the `\n` is ignored, and so is a blank line.
 - Requests, notifications (no `id`), responses and batches (an array) are as the spec defines, in both directions on one connection. A notification is never answered; a batch of notifications only is not answered at all.
-- A connection may send any number of requests; each is answered in the order received. Each connection is served on its own thread, so a slow client never delays another, or a run.
+- A connection may send any number of requests; each is answered in the order received. Each connection is served on its own thread, so a slow client never delays another, or a run. A `credits` notification may come between two responses, never between a request and its response; a client tells them apart by `id` (a notification has none).
+- A client must read what the daemon sends: a write to a connection that stays blocked for a second (the client reads nothing and its socket buffer is full) closes the connection.
 - Params are by name, an object; an array is `-32602`. An unknown key in params is `-32602`.
 - A line longer than 16 MiB is answered `-32600` and the connection closed.
 
@@ -67,6 +68,46 @@ A notification: the daemon looks at `inbox/`, `attention/` and `open/` now. `dec
 {"jsonrpc":"2.0","method":"wake"}
 ```
 
+### `credits`
+
+How many more messages each machine's queue takes now: credit-based flow control ([D104](../decisions.md#d104-the-socket-tells-a-sender-its-credits-and-the-queue-bound-stays-the-rule)), as AMQP's prefetch count, Reactive Streams' `request(n)` and HTTP/2's `WINDOW_UPDATE` tell a sender how much it may send. A machine's **credits** are its `queue` ([Concurrency](machines.md#concurrency)) less the messages counted against it (each unclaimed, non-reply message for it in `inbox/`), never below 0. A machine without `queue` has no bound: its credits are `null`, and a sender must bound itself.
+
+Params: optional `machines`, a list of machine names; every machine that loads when absent. An unknown machine is `-32602`. Result: `{ "machines": { "<m>": <n or null>, … } }`.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"credits","params":{"machines":["develop","notify"]}}
+{"jsonrpc":"2.0","id":4,"result":{"machines":{"develop":2,"notify":null}}}
+```
+
+### `credits.watch`
+
+The same params and result as `credits`; from then on the daemon sends this connection a `credits` notification each time the credits of a watched machine change. A second `credits.watch` on one connection replaces the first's machines; the watch ends with the connection.
+
+### The `credits` notification
+
+Sent by the daemon to a connection that called `credits.watch`, never answered: `{ "machines": { "<m>": <n or null> }, "removed": ["<m>"]? }`, with only the watched machines whose credits changed.
+
+- **What changes them.** A message queued (over the socket, by `decree emit`, by cron, or a file placed in `inbox/`), a message claimed, a machine's `queue` edited, a machine added or removed. A watcher watching every machine hears of a machine a reload added, with its credits; a watched machine a reload removed is absent from `machines` and listed in `removed`, which is present only when one was. A watched machine that is added again later is in `machines` again.
+- **When.** The daemon counts again when `inbox/`'s listing or a machine file changed, looking every 200 ms while a connection watches, and at once after a request or `wake` on the socket. A change made over the socket, a claim, and a `decree emit` from a shell (whose `wake` the daemon hears) reach watchers well within a second; a change by another process that sends no `wake` reaches them within 200 ms; an edited machine file is read again at that look, as the socket reads it for `emit`.
+- **How often.** Never more often than the credits change, and changes may be coalesced: two emits may arrive as one notification of their sum, so the sender acts on the latest value of each machine.
+
+```json
+{"jsonrpc":"2.0","method":"credits","params":{"machines":{"develop":0}}}
+{"jsonrpc":"2.0","method":"credits","params":{"machines":{},"removed":["notify"]}}
+```
+
+OpenRPC 1.3 describes only methods a client calls, so `openrpc.json` describes this notification under `x-notifications`, a specification extension.
+
+### Using credits
+
+A sender that queues work for decree (a front door such as decree-go, a NATS pull consumer) keeps a credit count per machine:
+
+1. Call `credits.watch` for the machines it feeds; the result is its first count.
+2. Fetch from its source at most that many messages for a machine (a JetStream pull consumer's batch size), and `emit` each, counting one down per `emit` sent.
+3. At zero, fetch nothing for that machine; wait for a `credits` notification that raises it. Each notification replaces the count with its value.
+4. **The count is the truth; the credits are advice.** Another writer (a person's `decree emit`, cron, a second sender) may take a place first, so an `emit` within the credits may still be refused `-32001`. Keep the message (do not acknowledge it at the source), and send it again after the next notification raises the credits.
+5. For a machine whose credits are `null`, nothing bounds the queue: the sender bounds itself, by its own limit on messages in flight.
+
 ## Waking
 
 The daemon sleeps between passes on one channel that carries both "a run stopped" and "wake": a request that queued something (`emit`, `reply`, `retry`) and every `wake` send the second, and the daemon runs its pass at once. `--interval` is the longest it sleeps with nothing to wake it (default `2s`). `daemon --once`'s waits, for runs to stop and for a timer, wake on the same channel, so a reply arriving while it waits on a timer is taken at once. A daemon with a `--machine` filter wakes for any message; one that is not its machine's stays in `inbox/` for the process that runs it.
@@ -79,9 +120,9 @@ The spec's codes where one fits, and one of decree's in the implementation range
 | --- | --- | --- |
 | `-32700` Parse error | The line is not JSON (or not UTF-8). `id` is `null`. | Fix the client. The connection stays usable. |
 | `-32600` Invalid Request | Not a request object: no `"jsonrpc": "2.0"`, no string `method`, an `id` that is not a string, number or null, `params` that are not an object or array, an empty batch. | Fix the client. The connection stays usable. |
-| `-32601` Method not found | A method other than `emit`, `reply`, `retry`, `wake`. | Fix the client. |
-| `-32602` Invalid params | Params of the wrong shape, or what `decree emit`, `reply` or `retry` would refuse for anything but a full queue: an unknown machine, a param of the wrong type, a stale wait id, a second reply to one wait, a run that cannot be retried. | Do not send it again unchanged. |
-| `-32001` Queue full | The machine's `queue` is full ([Concurrency](machines.md#concurrency)), as `decree emit`'s exit 75. `data` is `{ "machine": "<m>", "queue": <n> }`, `n` its bound. Nothing was queued. | Keep the message and send it again later. |
+| `-32601` Method not found | A method other than `emit`, `reply`, `retry`, `wake`, `credits`, `credits.watch`. | Fix the client. |
+| `-32602` Invalid params | Params of the wrong shape, an unknown machine named to `credits` or `credits.watch`, or what `decree emit`, `reply` or `retry` would refuse for anything but a full queue: an unknown machine, a param of the wrong type, a stale wait id, a second reply to one wait, a run that cannot be retried. | Do not send it again unchanged. |
+| `-32001` Queue full | The machine's `queue` is full ([Concurrency](machines.md#concurrency)), as `decree emit`'s exit 75. `data` is `{ "machine": "<m>", "queue": <n> }`, `n` its bound. Nothing was queued. | Keep the message and send it again later: after the next `credits` notification that raises the machine's credits ([Using credits](#using-credits)). |
 | `-32603` Internal error | An I/O failure. Nothing was queued. | It may be sent again. |
 
 ## Durability

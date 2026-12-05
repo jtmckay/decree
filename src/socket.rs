@@ -3,7 +3,9 @@
 //! 2.0 one JSON object per line, as MCP's stdio transport frames it. Its methods, described in
 //! `schema/v1/openrpc.json`, are `decree emit`, `decree reply` and `decree retry` through the
 //! same functions (`commands::emit::emit`, `commands::reply::reply`, `commands::retry::retry`),
-//! and `wake`. A result with an `id` is sent once the message is on disk (`message::queue`).
+//! `wake`, and `credits` and `credits.watch` (credit-based flow control: how many messages
+//! each machine's `queue` can still take). A result with an `id` is sent once the message is
+//! on disk (`message::queue`).
 //!
 //! One daemon per project owns the socket: one that finds another answering polls without
 //! it. The socket's mode lets connect exactly those who may write `inbox/`.
@@ -11,20 +13,29 @@
 //! Each connection is served on its own thread, requests in the order received, so a slow
 //! client never delays a run. A request that queued something, and every `wake`, wakes the
 //! pipeline's wait (`process::Waker`).
+//!
+//! One more thread, the credits monitor, keeps each machine's credits (`queue` minus the
+//! messages B02's `admission::waiting` counts) and sends each `credits.watch` connection a
+//! `credits` notification with the machines whose credits changed. It looks every `TICK`, and
+//! at once when a request or `wake` nudges it; it counts again only when `inbox/`'s listing
+//! or the machine files changed, so a look costs one directory read and the machine files.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::admission;
 use crate::commands::check::{self, Project};
 use crate::commands::emit::{self, Emit, Input, Params};
 use crate::commands::process::Waker;
@@ -47,6 +58,15 @@ const MAX_LINE: u64 = 16 << 20;
 
 /// How often the accepting thread looks whether the daemon is ending.
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
+
+/// How often the credits monitor looks for a change while a connection watches: a claim,
+/// another process's message, an edited machine reach watchers within this.
+const TICK: Duration = Duration::from_millis(200);
+
+/// How long a write to a client may block: a client that reads nothing for this long, with
+/// its socket buffer full, has its connection closed, so it never stalls the notifications
+/// to the others.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `.decree/daemon.sock` under `project_root`.
 pub(crate) fn path(project_root: &Path) -> PathBuf {
@@ -109,21 +129,24 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
         Err(e) => return not(format!("cannot listen on {shown}: {e}; this one polls")),
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let state = Arc::new(State {
-        project_root: project_root.to_path_buf(),
-        project: Mutex::new(project),
-        waker,
-    });
+    let state = Arc::new(State::new(project_root, project, waker));
     let thread = {
         let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
         std::thread::spawn(move || accept(&listener, &stop, &state))
+    };
+    let monitor = {
+        let stop = Arc::clone(&stop);
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || monitor(&stop, &state))
     };
     Listening {
         server: Some(Server {
             path,
             inode,
             stop,
-            thread: Some(thread),
+            state,
+            threads: vec![thread, monitor],
         }),
         line: format!("listening on {shown}"),
     }
@@ -135,13 +158,15 @@ pub(crate) struct Server {
     path: PathBuf,
     inode: (u64, u64),
     stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    state: Arc<State>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
+        self.state.nudge();
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
         let ours = std::fs::symlink_metadata(&self.path)
@@ -224,23 +249,219 @@ fn socket_mode(dir: u32) -> u32 {
     owner | group
 }
 
+/// Each machine's credits: how many more of its messages its `queue` takes now, `None` for
+/// a machine without `queue` (no bound).
+type Credits = BTreeMap<String, Option<usize>>;
+
+/// A connection's writer, shared by its thread's responses and the credits notifications.
+/// Its thread holds it while it handles a line and sends the response, so a notification
+/// never comes between a `credits.watch` and its result.
+type Writer = Arc<Mutex<io::BufWriter<UnixStream>>>;
+
+/// The credits as last counted, and what they were counted from.
+#[derive(Default)]
+struct Ledger {
+    /// `inbox/`'s messages, by name, when counted.
+    listing: Vec<String>,
+    /// The project counted against.
+    project: Option<Arc<Project>>,
+    credits: Credits,
+}
+
+/// A connection that called `credits.watch`.
+struct Watcher {
+    connection: u64,
+    /// The machines it watches; `None` for all of them.
+    machines: Option<BTreeSet<String>>,
+    /// What it was last told of each machine it watches that exists.
+    sent: Credits,
+    writer: Writer,
+}
+
 /// What every connection shares.
 struct State {
     project_root: PathBuf,
     /// The project as last loaded; reloaded when a machine file changes (`project`).
     project: Mutex<Arc<Project>>,
     waker: Waker,
+    ledger: Mutex<Ledger>,
+    watchers: Mutex<Vec<Watcher>>,
+    /// Set, with the condvar notified, to have the credits monitor look now.
+    nudged: Mutex<bool>,
+    nudge: Condvar,
+    /// The next connection's number.
+    connections: AtomicU64,
+}
+
+/// A lock, taken even if a thread panicked while it held it: every value behind one here
+/// is whole between statements.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl State {
+    fn new(project_root: &Path, project: Arc<Project>, waker: Waker) -> State {
+        State {
+            project_root: project_root.to_path_buf(),
+            project: Mutex::new(project),
+            waker,
+            ledger: Mutex::new(Ledger::default()),
+            watchers: Mutex::new(Vec::new()),
+            nudged: Mutex::new(false),
+            nudge: Condvar::new(),
+            connections: AtomicU64::new(0),
+        }
+    }
+
+    /// Have the credits monitor look now.
+    fn nudge(&self) {
+        *lock(&self.nudged) = true;
+        self.nudge.notify_all();
+    }
+
+    /// Every machine's credits now: counted again when `inbox/`'s listing or the project
+    /// changed since the last count, else the last count.
+    fn credits(&self) -> Result<(Arc<Project>, Credits), DecreeError> {
+        let project = self.project()?;
+        let listing = check::md_files(&project.decree_dir.join(INBOX_DIR))?;
+        let mut ledger = lock(&self.ledger);
+        let same = ledger.listing == listing
+            && ledger
+                .project
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &project));
+        if !same {
+            let waiting = admission::waiting(&project.decree_dir)?;
+            ledger.credits = credits(&project, &waiting);
+            ledger.listing = listing;
+            ledger.project = Some(Arc::clone(&project));
+        }
+        Ok((project, ledger.credits.clone()))
+    }
+
+    /// Send each watcher the machines whose credits differ from what it was last told, and
+    /// those removed. A watcher whose writer is busy is skipped until the next look; one
+    /// whose write fails is dropped and its connection shut.
+    fn publish(&self, credits: &Credits) {
+        let mut watchers = lock(&self.watchers);
+        watchers.retain_mut(|watcher| {
+            let (changed, removed) = watcher.changes(credits);
+            if changed.is_empty() && removed.is_empty() {
+                return true;
+            }
+            let mut writer = match watcher.writer.try_lock() {
+                Ok(writer) => writer,
+                Err(TryLockError::WouldBlock) => return true,
+                Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            };
+            let mut params = json!({ "machines": changed });
+            if !removed.is_empty() {
+                params["removed"] = json!(removed);
+            }
+            let notification = json!({ "jsonrpc": "2.0", "method": "credits", "params": params });
+            if send(&mut *writer, &notification).is_err() {
+                let _ = writer.get_ref().shutdown(std::net::Shutdown::Both);
+                return false;
+            }
+            for (machine, value) in changed {
+                watcher.sent.insert(machine, value);
+            }
+            for machine in removed {
+                watcher.sent.remove(&machine);
+            }
+            true
+        });
+    }
+
+    /// Have connection `connection` watch `machines` (all when `None`), told so far
+    /// `credits`; a second watch on one connection replaces the first.
+    fn watch(
+        &self,
+        connection: u64,
+        machines: Option<BTreeSet<String>>,
+        credits: Credits,
+        writer: &Writer,
+    ) {
+        let mut watchers = lock(&self.watchers);
+        watchers.retain(|w| w.connection != connection);
+        watchers.push(Watcher {
+            connection,
+            machines,
+            sent: credits,
+            writer: Arc::clone(writer),
+        });
+    }
+
+    /// Connection `connection` ended: it watches no more.
+    fn unwatch(&self, connection: u64) {
+        lock(&self.watchers).retain(|w| w.connection != connection);
+    }
     /// The project, loaded again when a machine file was added, removed or changed since,
     /// so a request is checked against the machines on disk, as `decree emit` checks it.
     fn project(&self) -> Result<Arc<Project>, DecreeError> {
-        let mut project = self.project.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut project = lock(&self.project);
         if check::read_sources(&project.decree_dir)? != project.sources {
             *project = Arc::new(Project::load(&self.project_root)?);
         }
         Ok(Arc::clone(&project))
+    }
+}
+
+impl Watcher {
+    /// What changed since the watcher was last told: each machine it watches whose credits
+    /// differ or that is new, and each it was told of that is gone.
+    fn changes(&self, credits: &Credits) -> (Credits, Vec<String>) {
+        let watched = |m: &String| self.machines.as_ref().is_none_or(|w| w.contains(m));
+        let changed = credits
+            .iter()
+            .filter(|(m, value)| watched(m) && self.sent.get(*m) != Some(value))
+            .map(|(m, value)| (m.clone(), *value))
+            .collect();
+        let removed = self
+            .sent
+            .keys()
+            .filter(|m| !credits.contains_key(*m))
+            .cloned()
+            .collect();
+        (changed, removed)
+    }
+}
+
+/// Each loaded machine's credits: its `queue` bound less the messages `waiting` for it, or
+/// `None` without a bound. A queue over its bound (a file placed straight in `inbox/`, a
+/// bound lowered) has none.
+fn credits(project: &Project, waiting: &BTreeMap<String, usize>) -> Credits {
+    project
+        .machines
+        .iter()
+        .map(|(id, machine)| {
+            let left = machine
+                .queue_bound()
+                .map(|bound| bound.saturating_sub(waiting.get(id).copied().unwrap_or(0)));
+            (id.clone(), left)
+        })
+        .collect()
+}
+
+/// The credits monitor: until `stop`, every `TICK` or when nudged, count the credits if
+/// anything changed and tell the watchers. A count that fails (an unreadable `inbox/`, a
+/// machine file that no longer loads) is tried again at the next look.
+fn monitor(stop: &AtomicBool, state: &State) {
+    while !stop.load(Ordering::Relaxed) {
+        {
+            let nudged = lock(&state.nudged);
+            let (mut nudged, _) = state
+                .nudge
+                .wait_timeout_while(nudged, TICK, |nudged| !*nudged)
+                .unwrap_or_else(PoisonError::into_inner);
+            *nudged = false;
+        }
+        if lock(&state.watchers).is_empty() {
+            continue;
+        }
+        if let Ok((_, credits)) = state.credits() {
+            state.publish(&credits);
+        }
     }
 }
 
@@ -271,7 +492,24 @@ fn serve(stream: UnixStream, state: &State) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    let mut writer = io::BufWriter::new(writer);
+    if stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err() {
+        return;
+    }
+    let connection = Connection {
+        id: state.connections.fetch_add(1, Ordering::Relaxed),
+        writer: Arc::new(Mutex::new(io::BufWriter::new(writer))),
+    };
+    serve_lines(stream, state, &connection);
+    state.unwatch(connection.id);
+}
+
+/// One connection's number, and its writer.
+struct Connection {
+    id: u64,
+    writer: Writer,
+}
+
+fn serve_lines(stream: UnixStream, state: &State, connection: &Connection) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     loop {
@@ -291,7 +529,7 @@ fn serve(stream: UnixStream, state: &State) {
                 "Invalid Request",
                 json!(format!("a line is longer than {MAX_LINE} bytes")),
             );
-            let _ = send(&mut writer, &response);
+            let _ = send(&mut *lock(&connection.writer), &response);
             return;
         }
         let text = line.strip_suffix(b"\n").unwrap_or(&line);
@@ -299,8 +537,9 @@ fn serve(stream: UnixStream, state: &State) {
         if text.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        if let Some(response) = handle_line(text, state) {
-            if send(&mut writer, &response).is_err() {
+        let mut writer = lock(&connection.writer);
+        if let Some(response) = handle_line(text, state, connection) {
+            if send(&mut *writer, &response).is_err() {
                 return;
             }
         }
@@ -317,7 +556,7 @@ fn send(writer: &mut impl Write, response: &Value) -> io::Result<()> {
 
 /// The response to one line: a request's, a batch's (an array, none if all were
 /// notifications), or none for a notification.
-fn handle_line(text: &[u8], state: &State) -> Option<Value> {
+fn handle_line(text: &[u8], state: &State, connection: &Connection) -> Option<Value> {
     let value: Value = match serde_json::from_slice(text) {
         Ok(value) => value,
         Err(e) => {
@@ -339,16 +578,16 @@ fn handle_line(text: &[u8], state: &State) -> Option<Value> {
         Value::Array(items) => {
             let responses: Vec<Value> = items
                 .into_iter()
-                .filter_map(|item| handle(item, state))
+                .filter_map(|item| handle(item, state, connection))
                 .collect();
             (!responses.is_empty()).then_some(Value::Array(responses))
         }
-        value => handle(value, state),
+        value => handle(value, state, connection),
     }
 }
 
 /// The response to one request object, or none for a notification.
-fn handle(value: Value, state: &State) -> Option<Value> {
+fn handle(value: Value, state: &State, connection: &Connection) -> Option<Value> {
     let invalid = |id: Value, why: &str| {
         Some(error(
             id,
@@ -377,7 +616,7 @@ fn handle(value: Value, state: &State) -> Option<Value> {
     if !matches!(params, None | Some(Value::Object(_) | Value::Array(_))) {
         return invalid(reply_id, "`params` is an object or an array");
     }
-    let result = call(&method, params, state);
+    let result = call(&method, params, state, connection);
     // A notification is never answered (JSON-RPC 2.0, section 4.1).
     let id = id?;
     Some(match result {
@@ -462,6 +701,13 @@ struct ReplyParams {
     tracestate: Option<String>,
 }
 
+/// `credits`' and `credits.watch`'s params: the machines, all when absent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreditsParams {
+    machines: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryParams {
@@ -477,8 +723,48 @@ fn params<T: for<'de> Deserialize<'de>>(params: Option<Value>) -> Result<T, Refu
     }
 }
 
-/// Run `method`. A method that queued or changed something wakes the pipeline.
-fn call(method: &str, raw: Option<Value>, state: &State) -> Result<Value, Refusal> {
+/// The machines `credits` and `credits.watch` name (all when `None`), and their credits
+/// now; an unknown machine is invalid params.
+fn selected(
+    state: &State,
+    machines: Option<Vec<String>>,
+) -> Result<(Option<BTreeSet<String>>, Credits), Refusal> {
+    let (_, credits) = state.credits()?;
+    let Some(machines) = machines else {
+        return Ok((None, credits));
+    };
+    let machines: BTreeSet<String> = machines.into_iter().collect();
+    if let Some(unknown) = machines.iter().find(|m| !credits.contains_key(*m)) {
+        return Err(Refusal::params(format!("unknown machine `{unknown}`")));
+    }
+    let credits = credits
+        .into_iter()
+        .filter(|(m, _)| machines.contains(m))
+        .collect();
+    Ok((Some(machines), credits))
+}
+
+/// Run `method`. A method that queued or changed something wakes the pipeline, and has the
+/// credits monitor look.
+fn call(
+    method: &str,
+    raw: Option<Value>,
+    state: &State,
+    connection: &Connection,
+) -> Result<Value, Refusal> {
+    let result = dispatch(method, raw, state, connection);
+    if matches!(method, "emit" | "reply" | "retry" | "wake") {
+        state.nudge();
+    }
+    result
+}
+
+fn dispatch(
+    method: &str,
+    raw: Option<Value>,
+    state: &State,
+    connection: &Connection,
+) -> Result<Value, Refusal> {
     match method {
         "emit" => {
             let p: EmitParams = params(raw)?;
@@ -550,11 +836,23 @@ fn call(method: &str, raw: Option<Value>, state: &State) -> Result<Value, Refusa
             state.waker.wake();
             Ok(json!({}))
         }
+        "credits" => {
+            let p: CreditsParams = params(raw)?;
+            let (_, credits) = selected(state, p.machines)?;
+            Ok(json!({ "machines": credits }))
+        }
+        "credits.watch" => {
+            let p: CreditsParams = params(raw)?;
+            let (machines, credits) = selected(state, p.machines)?;
+            state.watch(connection.id, machines, credits.clone(), &connection.writer);
+            Ok(json!({ "machines": credits }))
+        }
         _ => Err(Refusal {
             code: METHOD_NOT_FOUND,
             message: "Method not found",
             data: json!(format!(
-                "no method `{method}`; the methods are emit, reply, retry and wake"
+                "no method `{method}`; the methods are emit, reply, retry, wake, credits and \
+                 credits.watch"
             )),
         }),
     }
@@ -571,6 +869,75 @@ mod tests {
         assert_eq!(socket_mode(0o777), 0o660);
         assert_eq!(socket_mode(0o700), 0o600);
         assert_eq!(socket_mode(0o570), 0o060);
+    }
+
+    fn watcher(machines: Option<&[&str]>, sent: &[(&str, Option<usize>)]) -> Watcher {
+        let (stream, _) = UnixStream::pair().unwrap();
+        Watcher {
+            connection: 0,
+            machines: machines.map(|m| m.iter().map(|m| m.to_string()).collect()),
+            sent: credits_of(sent),
+            writer: Arc::new(Mutex::new(io::BufWriter::new(stream))),
+        }
+    }
+
+    fn credits_of(pairs: &[(&str, Option<usize>)]) -> Credits {
+        pairs.iter().map(|(m, v)| (m.to_string(), *v)).collect()
+    }
+
+    #[test]
+    fn a_watcher_is_told_only_what_changed_was_added_or_was_removed() {
+        let all = watcher(None, &[("a", Some(2)), ("b", None), ("c", Some(1))]);
+        let (changed, removed) =
+            all.changes(&credits_of(&[("a", Some(1)), ("b", None), ("d", None)]));
+        assert_eq!(changed, credits_of(&[("a", Some(1)), ("d", None)]));
+        assert_eq!(removed, ["c"]);
+        // Nothing changed: nothing to send.
+        let (changed, removed) = all.changes(&all.sent);
+        assert!(changed.is_empty() && removed.is_empty());
+
+        // A watcher of `a` alone hears nothing of others, and of `a` again once re-added.
+        let one = watcher(Some(&["a"]), &[("a", Some(2))]);
+        let (changed, removed) = one.changes(&credits_of(&[("b", Some(0))]));
+        assert!(changed.is_empty());
+        assert_eq!(removed, ["a"]);
+        let gone = watcher(Some(&["a"]), &[]);
+        let (changed, removed) = gone.changes(&credits_of(&[("a", Some(3))]));
+        assert_eq!(changed, credits_of(&[("a", Some(3))]));
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn credits_are_the_bound_less_what_waits_and_null_without_one() {
+        use crate::machine::load_machine_text;
+        let machine = |name: &str, queue: &str| {
+            let text = format!(
+                "name: {name}\ndescription: d\n{queue}initial: a\nstates:\n  \
+                 a: {{ invoke: x, transitions: {{ done: done }} }}\n  done: {{ final: true }}\n  \
+                 failed: {{ final: true }}\n"
+            );
+            (name.to_string(), load_machine_text(name, &text).unwrap())
+        };
+        let project = Project {
+            decree_dir: PathBuf::new(),
+            machine_ids: BTreeSet::new(),
+            machines: Arc::new(BTreeMap::from([
+                machine("three", "queue: 3\n"),
+                machine("over", "queue: 1\n"),
+                machine("free", ""),
+            ])),
+            problems: Vec::new(),
+            sources: BTreeMap::new(),
+        };
+        let waiting = BTreeMap::from([
+            ("three".to_string(), 1),
+            ("over".to_string(), 4),
+            ("free".to_string(), 9),
+        ]);
+        assert_eq!(
+            credits(&project, &waiting),
+            credits_of(&[("free", None), ("over", Some(0)), ("three", Some(2))])
+        );
     }
 
     #[test]
