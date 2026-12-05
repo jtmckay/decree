@@ -22,11 +22,14 @@
 //!
 //! One more thread, the credits monitor, keeps each machine's credits (`queue` minus the
 //! messages B02's `admission::waiting` counts) and sends each `credits.watch` connection a
-//! `credits` notification with the machines whose credits changed. It looks every `TICK`, and
-//! at once when a request or `wake` nudges it; it counts again only when `inbox/`'s listing
-//! or the machine files changed, so a look costs one directory read and the machine files.
+//! `credits` notification with the machines whose credits changed. Changes are pushed to it,
+//! never polled for: it looks when nudged, by a socket request or `wake`, or through `look` by
+//! this process's own queueing (`message::queue`), arrivals (`message::arrive`), claims
+//! (`message::claim`), machine reloads and each daemon pass, the `--interval` backstop for
+//! other processes' changes. A look counts again only when `inbox/`'s listing or the machine
+//! files changed, so it costs one directory read and the machine files.
 //! The same thread has the event feed look for other processes' writes (`stream::Feed::look_now`)
-//! at each tick and nudge while a connection subscribes.
+//! every `FEED_TICK` and at each nudge while a connection subscribes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -37,7 +40,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -69,9 +72,13 @@ const MAX_LINE: u64 = 16 << 20;
 /// How often the accepting thread looks whether the daemon is ending.
 const ACCEPT_POLL: Duration = Duration::from_millis(200);
 
-/// How often the credits monitor looks for a change while a connection watches: a claim,
-/// another process's message, an edited machine reach watchers within this.
-const TICK: Duration = Duration::from_millis(200);
+/// How often the monitor thread has the event feed look for other processes' writes
+/// (`stream`). The credits are never counted on this tick, only when a change is pushed.
+const FEED_TICK: Duration = Duration::from_millis(200);
+
+/// How soon a `credits` notification is tried again when its connection's writer was busy
+/// (the connection was answering a request).
+const RESEND: Duration = Duration::from_millis(10);
 
 /// How long a write to a client may block: a client that reads nothing for this long, with
 /// its socket buffer full, has its connection closed, so it never stalls the notifications
@@ -163,6 +170,7 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
     };
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(State::new(project_root, project, waker, Arc::clone(&stop)));
+    self::lock(&SERVERS).push(Arc::downgrade(&state));
     let thread = {
         let stop = Arc::clone(&stop);
         let state = Arc::clone(&state);
@@ -240,6 +248,8 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.state.feed.close();
+        let me = Arc::as_ptr(&self.state);
+        lock(&SERVERS).retain(|w| w.strong_count() > 0 && !std::ptr::eq(w.as_ptr(), me));
         self.state.nudge();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -336,6 +346,10 @@ struct State {
     waker: Waker,
     ledger: Mutex<Ledger>,
     watchers: Mutex<Vec<Watcher>>,
+    /// The project's `.decree/`, which `look` matches.
+    decree_dir: PathBuf,
+    /// How many times the credits monitor counted the credits (read `inbox/`).
+    looks: AtomicU64,
     /// Set, with the condvar notified, to have the credits monitor look now.
     nudged: Mutex<bool>,
     nudge: Condvar,
@@ -362,6 +376,8 @@ impl State {
     ) -> State {
         let feed = Feed::new(&project.decree_dir);
         State {
+            decree_dir: project.decree_dir.clone(),
+            looks: AtomicU64::new(0),
             feed,
             stop,
             project_root: project_root.to_path_buf(),
@@ -402,9 +418,11 @@ impl State {
     }
 
     /// Send each watcher the machines whose credits differ from what it was last told, and
-    /// those removed. A watcher whose writer is busy is skipped until the next look; one
-    /// whose write fails is dropped and its connection shut.
-    fn publish(&self, credits: &Credits) {
+    /// those removed. A watcher whose writer is busy (its connection is answering a request)
+    /// is skipped; one whose write fails is dropped and its connection shut. Returns whether
+    /// any was skipped, to be sent again soon (`RESEND`).
+    fn publish(&self, credits: &Credits) -> bool {
+        let mut skipped = false;
         let mut watchers = lock(&self.watchers);
         watchers.retain_mut(|watcher| {
             let (changed, removed) = watcher.changes(credits);
@@ -413,7 +431,10 @@ impl State {
             }
             let mut writer = match watcher.writer.try_lock() {
                 Ok(writer) => writer,
-                Err(TryLockError::WouldBlock) => return true,
+                Err(TryLockError::WouldBlock) => {
+                    skipped = true;
+                    return true;
+                }
                 Err(TryLockError::Poisoned(e)) => e.into_inner(),
             };
             let mut params = json!({ "machines": changed });
@@ -433,6 +454,16 @@ impl State {
             }
             true
         });
+        skipped
+    }
+
+    /// Whether `decree_dir` is this server's project's `.decree/`.
+    fn holds(&self, decree_dir: &Path) -> bool {
+        if decree_dir == self.decree_dir {
+            return true;
+        }
+        let id = |p: &Path| std::fs::metadata(p).map(|m| (m.dev(), m.ino())).ok();
+        id(decree_dir).is_some_and(|a| Some(a) == id(&self.decree_dir))
     }
 
     /// Have connection `connection` watch `machines` (all when `None`), told so far
@@ -505,26 +536,63 @@ fn credits(project: &Project, waiting: &BTreeMap<String, usize>) -> Credits {
         .collect()
 }
 
-/// The credits monitor: until `stop`, every `TICK` or when nudged, count the credits if
-/// anything changed and tell the watchers. A count that fails (an unreadable `inbox/`, a
-/// machine file that no longer loads) is tried again at the next look.
+/// The credits monitor: until `stop`, when nudged, count the credits if anything changed and
+/// tell the watchers; a notification skipped for a busy writer is sent again after `RESEND`.
+/// It never counts on a timer: with watchers and nothing pushed, it does not read `inbox/`.
+/// A count that fails (an unreadable `inbox/`, a machine file that no longer loads) is tried
+/// again at the next nudge. Every `FEED_TICK`, and at each nudge, the event feed looks.
 fn monitor(stop: &AtomicBool, state: &State) {
+    // The credits last counted, while a watcher still has to be sent them.
+    let mut unsent: Option<Credits> = None;
     while !stop.load(Ordering::Relaxed) {
-        {
+        let wait = if unsent.is_some() { RESEND } else { FEED_TICK };
+        let nudged = {
             let nudged = lock(&state.nudged);
             let (mut nudged, _) = state
                 .nudge
-                .wait_timeout_while(nudged, TICK, |nudged| !*nudged)
+                .wait_timeout_while(nudged, wait, |nudged| !*nudged)
                 .unwrap_or_else(PoisonError::into_inner);
-            *nudged = false;
-        }
+            std::mem::take(&mut *nudged)
+        };
         // A look that fails (an unreadable log) is tried again at the next.
         let _ = state.feed.look_now();
         if lock(&state.watchers).is_empty() {
+            unsent = None;
             continue;
         }
-        if let Ok((_, credits)) = state.credits() {
-            state.publish(&credits);
+        if nudged {
+            state.looks.fetch_add(1, Ordering::Relaxed);
+            if let Ok((_, credits)) = state.credits() {
+                unsent = Some(credits);
+            }
+        }
+        if let Some(credits) = unsent.take() {
+            if state.publish(&credits) {
+                unsent = Some(credits);
+            }
+        }
+    }
+}
+
+/// The servers listening in this process, for `look`.
+static SERVERS: Mutex<Vec<Weak<State>>> = Mutex::new(Vec::new());
+
+/// Something in the project whose `.decree/` is `decree_dir` that changes the credits
+/// happened in this process (a message queued, arrived or claimed, the machines reloaded),
+/// or a daemon pass looks for other processes' changes: the credits monitor of each server
+/// on that project looks now. Costs a lock when nothing listens.
+pub(crate) fn look(decree_dir: &Path) {
+    let servers: Vec<Arc<State>> = {
+        let mut servers = lock(&SERVERS);
+        if servers.is_empty() {
+            return;
+        }
+        servers.retain(|server| server.strong_count() > 0);
+        servers.iter().filter_map(Weak::upgrade).collect()
+    };
+    for server in servers {
+        if server.holds(decree_dir) {
+            server.nudge();
         }
     }
 }
@@ -1169,6 +1237,92 @@ mod tests {
             credits(&project, &waiting),
             credits_of(&[("free", None), ("over", Some(0)), ("three", Some(2))])
         );
+    }
+
+    /// The next line on `reader` within `limit`, which must be a `credits` notification; its
+    /// params. `None` if none came.
+    fn notification(reader: &mut BufReader<UnixStream>, limit: Duration) -> Option<Value> {
+        reader.get_ref().set_read_timeout(Some(limit)).unwrap();
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(n) if n > 0 => {}
+            _ => return None,
+        }
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["method"], "credits", "{value}");
+        Some(value["params"].clone())
+    }
+
+    /// Read notifications until `m`'s credits are `want`, each within a second.
+    fn reach(reader: &mut BufReader<UnixStream>, want: Value) {
+        loop {
+            let params = notification(reader, Duration::from_secs(1))
+                .unwrap_or_else(|| panic!("no notification of `m` reaching {want}"));
+            if params["machines"]["m"] == want {
+                return;
+            }
+        }
+    }
+
+    /// AC: with a watching client and nothing to do, the credits monitor does not read
+    /// `inbox/` (it counts no look in a second, as with `--interval 1h`); a message queued and
+    /// then claimed by the daemon's pipeline push their credits to the watcher within a second.
+    #[test]
+    fn the_monitor_never_looks_unpushed_and_a_claim_reaches_the_watcher() {
+        use crate::commands::process::Pipeline;
+        use crate::filter::Select;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let decree = root.join(DECREE_DIR);
+        let scripts = decree.join("machines/m/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(decree.join(INBOX_DIR)).unwrap();
+        std::fs::write(
+            decree.join("machines/m/machine.yml"),
+            "name: m\ndescription: d\nqueue: 2\ninitial: work\nstates:\n  \
+             work: { invoke: work, transitions: { done: done } }\n  done: { final: true }\n  \
+             failed: { final: true }\n",
+        )
+        .unwrap();
+        std::fs::write(scripts.join("work"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(scripts.join("work"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let project = Project::load(root).unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut pipeline = Pipeline::new(root, project, shutdown, "", &Select::default()).unwrap();
+        let listening = listen(root, pipeline.project(), pipeline.waker());
+        let server = listening.server.as_ref().expect("listening");
+        let looks = || server.state.looks.load(Ordering::Relaxed);
+
+        let stream = UnixStream::connect(path(root)).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"credits.watch\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"], json!({ "machines": { "m": 2 } }));
+
+        // A second with watchers and nothing pushed: no look, nothing sent.
+        let before = looks();
+        assert!(notification(&mut reader, Duration::from_secs(1)).is_none());
+        assert_eq!(
+            looks(),
+            before,
+            "the monitor read inbox/ with nothing pushed"
+        );
+
+        // Queued in this process (as the socket and cron queue), then claimed by a pass.
+        let mut message = crate::message::Message::new("Go.");
+        message.set("machine", "m");
+        crate::message::queue(&decree, &mut message).unwrap();
+        reach(&mut reader, json!(1));
+        assert!(pipeline.step().unwrap(), "the pass claimed the message");
+        reach(&mut reader, json!(2));
+        assert!(looks() > before);
+        pipeline.wait_all();
     }
 
     #[test]

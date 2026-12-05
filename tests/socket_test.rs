@@ -1222,29 +1222,38 @@ fn a_watcher_hears_credits_fall_and_rise_within_a_second() {
 }
 
 /// AC: a watcher hears a machine's `queue` edited from 2 to 5 once the daemon reloads it,
-/// a machine added (with `null`, no bound), and one removed (listed in `removed`).
+/// a machine added (with `null`, no bound), and one removed (listed in `removed`). The daemon
+/// polls hourly, so each edit is followed by a `wake` (another connection's), and the reload
+/// of the pass it starts pushes the new credits, within a second.
 #[test]
 fn a_watcher_hears_a_reloaded_queue_and_machines_added_and_removed() {
     let p = Project::new(2);
     let _daemon = p.daemon(&["--interval", "1h"]);
     let mut watcher = Client::connect(&p.socket());
+    let mut waker = Client::connect(&p.socket());
     assert_eq!(
         watcher.ok("credits.watch", json!({})),
         json!({ "machines": { "gate": 2 } })
     );
     let gate = p.decree().join("machines/gate/machine.yml");
     common::write_file(&gate, GATE.replace("QUEUE", "5"));
-    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    // Edited, not yet reloaded: nothing looks until the daemon is woken.
+    assert!(watcher.credits(Duration::from_millis(300)).is_none());
+    waker.ok("wake", json!({}));
+    let params = watcher.credits(WOKEN).unwrap();
     assert_eq!(params, json!({ "machines": { "gate": 5 } }));
 
     p.machine("free", FREE, "#!/usr/bin/env bash\n");
-    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    waker.ok("wake", json!({}));
+    let params = watcher.credits(WOKEN).unwrap();
     assert_eq!(params, json!({ "machines": { "free": null } }));
 
     fs::remove_dir_all(p.decree().join("machines/free")).unwrap();
-    let params = watcher.credits(Duration::from_secs(5)).unwrap();
+    waker.ok("wake", json!({}));
+    let params = watcher.credits(WOKEN).unwrap();
     assert_eq!(params, json!({ "machines": {}, "removed": ["free"] }));
     // Nothing changed since: nothing is sent.
+    waker.ok("wake", json!({}));
     assert!(watcher.credits(Duration::from_millis(500)).is_none());
 }
 

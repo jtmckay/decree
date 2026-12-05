@@ -322,6 +322,7 @@ pub fn queue(decree_dir: &Path, message: &mut Message) -> Result<String, Message
     std::fs::create_dir_all(&inbox).map_err(io_err(&inbox))?;
     let id = new_id(decree_dir, |_| Ok(true))?;
     write_queued(&inbox, &id, message)?;
+    crate::socket::look(decree_dir);
     Ok(id)
 }
 
@@ -524,6 +525,10 @@ pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> 
             keys = Some(held);
         }
     }
+    // A file another process placed here: watchers of the credits hear of it now.
+    if !renamed.is_empty() {
+        crate::socket::look(decree_dir);
+    }
     Ok(renamed)
 }
 
@@ -609,7 +614,7 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
     };
     let target = run_dir.join(MESSAGE_FILE);
     match std::fs::rename(&path, &target) {
-        Ok(()) => {}
+        Ok(()) => crate::socket::look(decree_dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let _ = std::fs::remove_dir(&run_dir);
             let _ = crate::open::remove(decree_dir, &id);

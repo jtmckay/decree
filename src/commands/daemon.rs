@@ -146,6 +146,10 @@ fn pass(
     // What cron queued starts in this pass; a run that stops is collected as the daemon
     // sleeps, and what it freed starts in the next.
     pipeline.step()?;
+    // The credits' backstop for other processes' changes (a file placed in `inbox/`, a
+    // second daemon's claim): the socket's monitor looks at each pass, at `--interval` or
+    // at once on a `wake`. This process's own changes reached it as they happened.
+    socket::look(&project_root.join(layout::DECREE_DIR));
     Ok(())
 }
 

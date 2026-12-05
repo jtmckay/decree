@@ -336,6 +336,8 @@ impl Pipeline {
             Ok(changed) => {
                 self.machine_error = None;
                 if !changed.is_empty() {
+                    // A machine's `queue` may have changed: watchers hear its credits now.
+                    crate::socket::look(&self.project.decree_dir);
                     report::notice(format!(
                         "{}reloaded machines: {}",
                         self.prefix,
