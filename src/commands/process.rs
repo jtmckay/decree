@@ -444,10 +444,12 @@ impl Pipeline {
         std::mem::take(&mut self.errored)
     }
 
-    /// At start: mark runs a crash left behind `interrupted` (never continued). The
-    /// `pending` runs it leaves are dispatched by the next pass (docs/reference/messages.md,
-    /// Run status).
+    /// At start: delete the queue locks an earlier build left in `inbox/`
+    /// (`admission::remove_inbox_locks`), and mark runs a crash left behind `interrupted`
+    /// (never continued). The `pending` runs it leaves are dispatched by the next pass
+    /// (docs/reference/messages.md, Run status).
     pub(crate) fn recover(&mut self) -> Result<(), Stop> {
+        crate::admission::remove_inbox_locks(&self.ctx.project_root.join(DECREE_DIR))?;
         let recovery = recover::recover(&self.ctx, |id| self.owns(id))?;
         for (id, state) in &recovery.crashed {
             eprintln!(

@@ -296,6 +296,36 @@ fn a_cron_file_firing_into_a_full_queue_is_skipped_until_it_drains() {
     assert_eq!(p.runs().len(), 3);
 }
 
+/// Every file in `dir`, hidden ones too, sorted.
+fn all_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The queue lock is `.decree/cache/queues/<machine>.lock`, never in `inbox/`, which holds
+/// only messages; a lock an earlier build left in `inbox/` is deleted at daemon start.
+#[test]
+fn the_queue_lock_lives_in_cache_and_the_daemon_deletes_one_left_in_inbox() {
+    let p = Project::new(2);
+    assert!(p.emit("gate").status.success());
+    assert!(p.decree().join("cache/queues/gate.lock").is_file());
+    let inbox = all_names(&p.decree().join("inbox"));
+    assert_eq!(inbox.len(), 1, "{inbox:?}");
+    assert!(inbox[0].ends_with(".md") && !inbox[0].starts_with('.'));
+
+    common::write_file(&p.decree().join("inbox/.gate.queue.lock"), "");
+    common::write_file(&p.decree().join("inbox/.gone.queue.lock"), "");
+    let out = p.daemon_once();
+    assert!(out.status.success(), "{}", stderr(&out));
+    // The message was claimed; the two stale locks are gone with it.
+    assert_eq!(all_names(&p.decree().join("inbox")), Vec::<String>::new());
+    assert_eq!(p.runs().len(), 1);
+}
+
 /// `decree status` shows a bounded machine's queue as `<waiting>/<n>`, in text and JSON.
 #[test]
 fn status_shows_a_bounded_queue_as_waiting_of_n() {

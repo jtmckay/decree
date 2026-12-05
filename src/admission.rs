@@ -6,8 +6,9 @@
 //! What counts is each inbox message whose `machine` is the machine and that is not a reply
 //! (`to:`): a reply answers a run that exists and is never refused. A run being executed,
 //! waiting or `pending` was claimed, and does not count. Admission is atomic across
-//! processes: the writer holds an exclusive `flock` on `inbox/.<machine>.queue.lock` while
-//! it counts and writes, as a run holds its concurrency slot (`crate::slots`).
+//! processes: the writer holds an exclusive `flock` on `.decree/cache/queues/<machine>.lock`
+//! while it counts and writes, as a run holds its concurrency slot in `cache/slots/`
+//! (`crate::slots`). `inbox/` holds only messages: no lock file goes there.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -16,7 +17,7 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 
 use crate::idempotency::{self, Keys};
-use crate::layout::INBOX_DIR;
+use crate::layout::{CACHE_DIR, INBOX_DIR};
 use crate::machine::LoadedMachine;
 use crate::message::{self, Message, MessageError};
 
@@ -83,9 +84,7 @@ fn admit_unkeyed(
     let Some((machine, bound)) = bounded else {
         return message::queue(decree_dir, message).map(Admission::Queued);
     };
-    let inbox = decree_dir.join(INBOX_DIR);
-    std::fs::create_dir_all(&inbox).map_err(io_err(&inbox))?;
-    let _lock = lock(&inbox, &machine)?;
+    let _lock = lock(decree_dir, &machine)?;
     let waiting = waiting(decree_dir)?.get(&machine).copied().unwrap_or(0);
     if waiting >= bound {
         return Ok(Admission::Full {
@@ -137,10 +136,45 @@ pub fn waiting(decree_dir: &Path) -> Result<BTreeMap<String, usize>, MessageErro
     Ok(counts)
 }
 
-/// The exclusive lock on `inbox/.<machine>.queue.lock`, waiting for it: held while one
-/// writer counts and writes. Dropping the file frees it, as does the process ending.
-fn lock(inbox: &Path, machine: &str) -> Result<File, MessageError> {
-    flock(&inbox.join(format!(".{machine}.queue.lock")))
+/// `.decree/cache/queues/`: the queue locks, one per bounded machine.
+const QUEUES_DIR: &str = "queues";
+
+/// The exclusive lock on `.decree/cache/queues/<machine>.lock`, waiting for it: held while
+/// one writer counts and writes. Dropping the file frees it, as does the process ending.
+fn lock(decree_dir: &Path, machine: &str) -> Result<File, MessageError> {
+    let dir = decree_dir.join(CACHE_DIR).join(QUEUES_DIR);
+    std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+    flock(&dir.join(format!("{machine}.lock")))
+}
+
+/// Delete each `inbox/.<machine>.queue.lock` an earlier build left, which kept its queue
+/// locks in `inbox/`: the daemon does this at start, so `inbox/` holds only messages.
+/// Returns how many it deleted. A file gone already is not an error.
+pub fn remove_inbox_locks(decree_dir: &Path) -> Result<usize, MessageError> {
+    let inbox = decree_dir.join(INBOX_DIR);
+    let entries = match std::fs::read_dir(&inbox) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(io_err(&inbox)(e)),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry.map_err(io_err(&inbox))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with('.') && name.ends_with(".queue.lock")) {
+            continue;
+        }
+        let path = entry.path();
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io_err(&path)(e)),
+        }
+    }
+    Ok(removed)
 }
 
 /// An exclusive `flock` on the file at `path`, created if missing, waiting for it. Dropping
@@ -220,6 +254,14 @@ mod tests {
             }
         );
         assert_eq!(inbox_len(tmp.path()), 2);
+        // The lock is in `cache/queues/`; `inbox/` holds only the two messages.
+        assert!(tmp.path().join("cache/queues/m.lock").is_file());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join(INBOX_DIR))
+                .unwrap()
+                .count(),
+            2
+        );
         // A reply is never refused, nor counted.
         let mut reply = for_m();
         reply.set("to", "x");
@@ -292,6 +334,25 @@ mod tests {
             }
         }
         assert_eq!(inbox_len(tmp.path()), 1);
+    }
+
+    #[test]
+    fn inbox_locks_an_earlier_build_left_are_removed_and_messages_kept() {
+        let tmp = TempDir::new().unwrap();
+        assert_eq!(remove_inbox_locks(tmp.path()).unwrap(), 0);
+        let inbox = tmp.path().join(INBOX_DIR);
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::write(inbox.join(".m.queue.lock"), "").unwrap();
+        std::fs::write(inbox.join(".other-m.queue.lock"), "").unwrap();
+        std::fs::write(inbox.join("a.md"), "---\nmachine: m\n---\n").unwrap();
+        std::fs::write(inbox.join(".a.md.tmp"), "").unwrap();
+        assert_eq!(remove_inbox_locks(tmp.path()).unwrap(), 2);
+        let mut left: Vec<_> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, [".a.md.tmp", "a.md"]);
     }
 
     #[test]

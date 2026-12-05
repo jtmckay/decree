@@ -103,7 +103,7 @@ Each building block has its own directory in `.decree/`:
   .env                              # optional, never committed: KEY=value variables every script gets, secrets included (scripts.md, .env files)
   .env.<name>                       # optional, never committed: a machine's `env_file`, for that machine's scripts only
   .env.example                      # optional, committed: the template people copy to .env; decree never reads it
-  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps cache/plugins/ there, its record of each plugin install (plugins.md), cache/slots/, the concurrency locks (machines.md), and cache/daemon.lock, the lock that decides which daemon owns daemon.sock (socket.md)
+  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps cache/plugins/ there, its record of each plugin install (plugins.md), cache/slots/, the concurrency locks, and cache/queues/, the queue locks (machines.md), and cache/daemon.lock, the lock that decides which daemon owns daemon.sock (socket.md)
   archive/<name>/<time>.md          # written by `decree install`, never committed (its own .gitignore is `*`): what an install replaced, an installed copy edited in place (exported as a plugin file) or a plugin file, which `decree install <file>` restores (plugins.md)
   process.log                       # what `daemon` prints as runs go, its last 2 MiB, even with --quiet (cli.md, Output)
   daemon.sock                       # the socket a running daemon listens on, removed when it exits; never committed (socket.md)
