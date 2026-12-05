@@ -13,8 +13,8 @@ Prior art: Python's `venv` (3.13+) writes a `.gitignore` holding `*` into the en
 
 ## Outcome
 
-- Whenever decree creates `.decree/open/` or `.decree/keys/`, it also writes `<folder>/.gitignore` holding a comment line naming decree and then `*`, if that file is missing. Decree creates these folders in one place each; write the file there, through one helper, so any folder added later uses it. The daemon start that reconciles `open/` (B01) writes it too, so a folder made by an earlier build of this branch gets it.
-- The lines for `open/` and `keys/` stay in `src/templates/gitignore` (they are harmless and document the layout). Remove the CHANGELOG note that asks 0.6 projects to add them by hand, and say instead that nothing needs editing.
+- Whenever decree creates `.decree/open/` or `.decree/keys/`, it also writes `<folder>/.gitignore` holding a comment line naming decree and then `*`, if that file is missing. Decree creates these folders in one place each; write the file there, through one helper, so any folder added later uses it. Nothing writes it into a folder that already exists: no released decree made these folders, so there is nothing to repair. No code for an earlier unreleased build of this branch.
+- Remove the lines for `open/` and `keys/` from `src/templates/gitignore` and from every installed copy (this repository's and the examples'): each folder ignores itself, and one mechanism is enough. `decree check` must not call a `.decree/.gitignore` without them out of date. Remove the CHANGELOG note that asks 0.6 projects to add them by hand, and say instead that nothing needs editing.
 - Readers that list these folders skip `.gitignore` (and any dot-file), as `inbox/` readers skip `.tmp` files.
 - Nothing else about `.decree/.gitignore`, `inbox/`, `runs/` or `attention/` changes.
 
@@ -38,6 +38,10 @@ Prior art: Python's `venv` (3.13+) writes a `.gitignore` holding `*` into the en
   **When** a `decree_develop` run's `clean_tree` step runs while that run is open
   **Then** it passes (a test of the official plugin's `clean_tree` against that template)
 
-- **Given** `.decree/open/` exists without its `.gitignore` (made by an earlier build)
-  **When** `decree daemon --once` starts
-  **Then** the file is written, and the reconcile does not treat `.gitignore` as a run
+- **Given** a project made by `decree init` with this build, committed clean
+  **When** a run is left waiting and a message is emitted with `--idempotency-key`
+  **Then** `git status --porcelain` prints nothing, and `.decree/.gitignore` names neither `open/` nor `keys/`
+
+- **Given** `.decree/open/` holding its `.gitignore`
+  **When** `decree daemon --once` starts and reconciles it
+  **Then** the reconcile does not treat `.gitignore` as a run
