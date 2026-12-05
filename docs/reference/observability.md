@@ -1,6 +1,6 @@
 # Observability
 
-`events.jsonl` is the telemetry interface, with `traces.jsonl` beside it for OpenTelemetry tools ([Traces](#traces)): decree adds no metrics endpoint and no exporter. Any log shipper that tails files can read it; the reference setup is Grafana Alloy into Loki, shown in [`examples/observability/`](../../examples/observability/README.md).
+`events.jsonl` is the telemetry interface, with `traces.jsonl` beside it for OpenTelemetry tools ([Traces](#traces)), and a running daemon streams the same events over its socket ([Event stream](#event-stream)): decree adds no metrics endpoint and no exporter. Any log shipper that tails files can read it; the reference setup is Grafana Alloy into Loki, shown in [`examples/observability/`](../../examples/observability/README.md).
 
 - **Ship** `.decree/runs/*/events.jsonl` (events) and, optionally, `.decree/runs/*/*.log` (script output). `traces.jsonl` goes to a trace store instead ([Traces](#traces)).
 - **Timestamps.** Use the event's `ts` as the log timestamp, so back-filled and late-shipped events land at the right time.
@@ -48,6 +48,16 @@ increase(decree_runs_total{state="failed"}[10m]) > 0
 # p95 run duration per machine, in seconds
 histogram_quantile(0.95, sum by (machine, le) (rate(decree_run_duration_milliseconds_bucket[1d]))) / 1000
 ```
+
+## Event stream
+
+The files are for log stores, which tail them. A program that acts on a run's events as they happen (a front door that tells a sender its run finished, a publisher onto NATS or Kafka) subscribes to the daemon's socket instead: [`events.subscribe`](socket.md#eventssubscribe) sends every line appended to any run's `events.jsonl`, as written, in each run's `seq` order, with the run's id and its root run's machine. It is the same record as the files, not a second one: nothing more is written to disk, and a client that was away replays from `runs/` what it missed, from the last cursor it received.
+
+- **At least once.** A replay repeats events near its cursor and never skips one. `(run, event.seq)` names an event: dedupe on it, and make it the id of what you publish (NATS JetStream's `Nats-Msg-Id: <run>:<seq>`, a CloudEvent's `id`).
+- **Timestamps.** As for the files, use `event.ts`; the order notifications arrive in is the order the daemon saw the lines, which across runs is not `ts` order. A wall clock that steps back (an NTP correction, a restored VM) never makes `ts` fall behind a cursor the daemon has issued: writers hold `ts` at that cursor until the clock catches up, and the daemon prints that it does ([The cursor](socket.md#the-cursor)). So a run of events with one `ts`, a little in the future, means the host's clock stepped back.
+- **Latency.** The daemon's own runs' events are sent as they are written. Another process's (`decree cancel` and `retry` from a shell, a second daemon) at once on the `wake` it sends, else at the daemon's next pass (`--interval`).
+- **Retention.** Replay reaches as far back as `runs/` does. A cursor older than every run still on disk is answered `"truncated": true`: what `decree_prune` deleted is in the log store, not the stream.
+- **A slow consumer** is cut loose with `events.overflow` after 1024 unread notifications, and resubscribes from its cursor; it never holds up a run.
 
 ## Traces
 

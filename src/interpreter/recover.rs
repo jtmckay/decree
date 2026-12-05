@@ -12,9 +12,10 @@ use crate::events::{
     current_state, first_text, is_type, last_event, read_events, text, waiting_child, Event,
     EventLog, EVENTS_FILE,
 };
-use crate::layout::MESSAGE_FILE;
+use crate::layout::{DECREE_DIR, MESSAGE_FILE};
 use crate::machine::{LoadedMachine, FAILED};
 use crate::message::{lock_state, run_ids, LockState, Message, MessageError, LOCK_FILE};
+use crate::open;
 use crate::runtime::{Running, RUNNING_FILE};
 
 /// What `recover` found (docs/reference/messages.md, Run status).
@@ -36,11 +37,20 @@ pub struct Recovery {
 /// are skipped: there is no state to record or continue. So are finished runs, from their
 /// last line alone, and runs `owns` is false for: those of machines this process does not
 /// run, which it leaves untouched.
+///
+/// It also reconciles `.decree/open/` (docs/reference/messages.md, Open runs) with `runs/`,
+/// for every run whatever `owns` says, since the index is the project's: each unfinished
+/// run gets its file, and each file of a run that is finished or gone is deleted.
 pub fn recover(ctx: &Context, owns: impl Fn(&str) -> bool) -> Result<Recovery, InterpreterError> {
     let runs = ctx.runs_dir();
+    let decree_dir = ctx.project_root.join(DECREE_DIR);
     let mut found = Recovery::default();
     for id in run_ids(&runs).map_err(io_err(&runs))? {
-        if ctx.run_finished(&id)?.is_some() || !owns(&id) {
+        if ctx.run_finished(&id)?.is_some() && open::drop_finished(ctx, &id)? {
+            continue;
+        }
+        open::record(&decree_dir, &id)?;
+        if !owns(&id) {
             continue;
         }
         let run_dir = runs.join(&id);
@@ -76,6 +86,7 @@ pub fn recover(ctx: &Context, owns: impl Fn(&str) -> bool) -> Result<Recovery, I
             _ => {}
         }
     }
+    open::drop_gone(&decree_dir)?;
     Ok(found)
 }
 
@@ -222,6 +233,8 @@ impl Context {
     /// else in its log is read (docs/reference/messages.md, Run status). Only `decree retry`
     /// appends after it. Scans over every run check this first.
     pub fn run_finished(&self, run_id: &str) -> Result<Option<Event>, InterpreterError> {
+        #[cfg(test)]
+        logs_read::note(run_id);
         let dir = self.runs_dir().join(run_id);
         let last = last_event(&dir).map_err(io_err(&dir.join(EVENTS_FILE)))?;
         Ok(last.filter(|e| is_type(e, "run_finished")))
@@ -229,6 +242,8 @@ impl Context {
 
     /// Every event of run `run_id`.
     pub fn events(&self, run_id: &str) -> Result<Vec<Event>, InterpreterError> {
+        #[cfg(test)]
+        logs_read::note(run_id);
         let dir = self.runs_dir().join(run_id);
         read_events(&dir).map_err(io_err(&dir.join(EVENTS_FILE)))
     }
@@ -248,5 +263,26 @@ impl Context {
         Ok(current_state(&events)
             .filter(|_| finished)
             .map(String::from))
+    }
+}
+
+/// The runs whose log this thread read through `Context::run_finished` or `Context::events`,
+/// so a test can count what a pass reads.
+#[cfg(test)]
+pub(crate) mod logs_read {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+
+    thread_local! {
+        static READ: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    }
+
+    pub(crate) fn note(run_id: &str) {
+        READ.with(|r| r.borrow_mut().insert(run_id.to_string()));
+    }
+
+    /// The runs read since the last `take`, in `id` order; starts again empty.
+    pub(crate) fn take() -> Vec<String> {
+        READ.with(|r| std::mem::take(&mut *r.borrow_mut()).into_iter().collect())
     }
 }

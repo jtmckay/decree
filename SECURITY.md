@@ -17,7 +17,9 @@ decree is a local automation tool, and it trusts its project directory.
 - **Messages are instructions.** A message's body becomes the prompt of the official plugins' AI calls (`decree_develop` and its variants, `decree_infra`, `decree_qa`, `decree_develop_by_size`), and of the project's own plugins that extend them.
 - **The official plugins let Claude act.** They call Claude with `--permission-mode auto` by default (`CLAUDE_PERMISSION_MODE` changes it), so a message can lead to file edits and commands.
 
-So anyone who can write to `.decree/inbox/` or a machine's `cron/` or `order/`, or run `decree emit`, can direct work on that machine.
+So anyone who can write to `.decree/inbox/` or a machine's `cron/` or `order/`, run `decree emit`, or connect to `.decree/daemon.sock`, can direct work on that machine.
+
+- **The daemon's socket is the inbox's door.** A running daemon listens on `.decree/daemon.sock` ([socket.md](docs/reference/socket.md#access)). Connecting is the same power as writing a message to `inbox/`, and no more: it queues messages, replies and retries through the same checks as `decree emit`, `reply` and `retry`. The socket takes `inbox/`'s group, and is open to its owner and its group exactly when each may write `inbox/`, and never to others; it gets that mode before it is reachable at its path. It is never on the network. Which daemon owns it is decided by an exclusive `flock` on `.decree/cache/daemon.lock`: anyone who may write `.decree/cache/` can hold that lock, which makes a starting daemon poll without a socket, nothing more; the same people can already take the concurrency slots there and write `.decree/`.
 
 ## Recommendations
 

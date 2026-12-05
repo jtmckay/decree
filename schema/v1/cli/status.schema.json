@@ -65,7 +65,8 @@
       },
       "queued": {
         "inbox": [],
-        "held": []
+        "held": [],
+        "bounded": { "develop": { "waiting": 0, "queue": 100 } }
       },
       "executing": {}
     },
@@ -224,7 +225,8 @@
           "description": "Messages waiting to run.",
           "required": [
             "inbox",
-            "held"
+            "held",
+            "bounded"
           ],
           "additionalProperties": false,
           "properties": {
@@ -241,6 +243,19 @@
                 "type": "string"
               },
               "description": "The filenames in `inbox` that a file in .decree/attention/ keeps there: messages for a held machine, or replies to its runs. They run once the file goes."
+            },
+            "bounded": {
+              "type": "object",
+              "description": "Each machine with a `queue` bound (machine.schema.json), by id: `waiting`, how many of its messages wait in inbox/ (not replies), and `queue`, the bound. A `decree emit` for it exits 75 while `waiting` is at least `queue`. Empty when no machine has one.",
+              "additionalProperties": {
+                "type": "object",
+                "required": ["waiting", "queue"],
+                "additionalProperties": false,
+                "properties": {
+                  "waiting": { "type": "integer", "minimum": 0, "description": "Its messages in inbox/, not replies." },
+                  "queue": { "type": "integer", "minimum": 1, "description": "Its `queue`." }
+                }
+              }
             }
           }
         },

@@ -1319,3 +1319,29 @@ fn concurrency_and_its_group() {
         "{found:?}"
     );
 }
+
+/// V22: `queue` is a whole number of at least 1; absent is no bound.
+#[test]
+fn queue_is_a_whole_number_of_at_least_one() {
+    let m = |head: &str| {
+        format!(
+            "name: m\ndescription: d\n{head}initial: a\nstates:\n  \
+             a: {{ invoke: x, transitions: {{ done: done }} }}\n  done: {{ final: true }}\n  \
+             failed: {{ final: true }}\n"
+        )
+    };
+    assert_eq!(load("m", &m("")).queue_bound(), None);
+    let two = m("queue: 2\n");
+    assert_eq!(load("m", &two).queue_bound(), Some(2));
+    assert!(problems_with(&two, &[]).is_empty());
+    for (value, shown) in [("0", "0"), ("two", "two"), ("-1", "-1"), ("1.5", "1.5")] {
+        let text = m(&format!("concurrency: 2\nqueue: {value}\n"));
+        assert_eq!(load("m", &text).queue_bound(), None);
+        assert_eq!(
+            problems_with(&text, &[]),
+            [format!(
+                "line 4: queue {shown} is not a whole number of at least 1 (V22)"
+            )]
+        );
+    }
+}

@@ -42,6 +42,12 @@
       "description": "Machines that name the same group share its slots: at most `concurrency` runs of all of them execute at once, and every machine of the group gives the same `concurrency` (V14), as GitHub Actions' `concurrency.group`. For machines that must not run beside each other, such as those editing one git work tree. No chain of invokes may lead from a group's slots back to them, a machine in the group or one in another group that invokes back (V20): a child would wait for a slot its parent holds. Default: none, each machine its own slots.",
       "examples": ["worktree"]
     },
+    "queue": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "How many of this machine's messages may wait in inbox/, unclaimed (V22), as RabbitMQ's `x-max-length` with `overflow: reject-publish`: a `decree emit` into a full queue is refused with exit 75 (sysexits.h `EX_TEMPFAIL`, try again later) and adds no file, and a cron file that fires into it is skipped. Counts the inbox messages whose `machine` is this one and that are not replies (`to:`); a run being executed, waiting or pending was claimed and does not count. A reply is never refused. A machine of a `concurrency_group` bounds only its own messages. Default: none, no bound.",
+      "examples": [100]
+    },
     "state_files": {
       "type": "object",
       "description": "Extension: what the machine keeps between runs, in .decree/machines/<machine>/state/ (DECREE_STATE_DIR). A map of names to descriptions: each name is a file or folder directly in the state folder, matching ^[A-Za-z0-9][A-Za-z0-9._-]*$ (no `/`), and each description says what it is and which states read or write it (V14). `decree check` warns about anything in the state folder that is not declared. A file named `*.git.*` (`order.git.txt`, `swap/box1.git.sh`) is committed; any other is not. Outputs for people go wherever the user wants, not here.",

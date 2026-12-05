@@ -5,13 +5,14 @@ decree runs durable state-machine workflows from plain files: every run is an ap
 | File | Subject |
 | --- | --- |
 | [messages.md](messages.md) | Frontmatter, parsing, the lifecycle of a message, replies, the run lock, order files, cron files |
-| [machines.md](machines.md) | Examples, `invoke`, keys, state, concurrency, the SCXML subset, rules, the machine schema, validation V1–V21, M2–M3, E1 and P1–P3 |
+| [machines.md](machines.md) | Examples, `invoke`, keys, state, concurrency, the SCXML subset, rules, the machine schema, validation V1–V22, M2–M3, E1 and P1–P3 |
 | [scripts.md](scripts.md) | Resolution, execution, environment (`.decree/.env`, a machine's `env_file`), a machine's files beside its scripts, declared environment, state, run-directory files, events from an invoke |
 | [runs.md](runs.md) | The step loop, `check`, `model` and routers, sub-machines, `reply`, `events.jsonl` |
 | [cli.md](cli.md) | Every command and its exit codes |
+| [socket.md](socket.md) | The daemon's socket, `.decree/daemon.sock`: ownership, access, JSON-RPC framing, `emit`, `reply`, `retry`, `wake`, `credits` and `credits.watch` (flow control), `events.subscribe` (the run event stream, replay from a cursor), error codes, durability |
 | [plugins.md](plugins.md) | The plugin file, official plugins, `extends`, needs, `source`, installing, converting a 0.5 project |
 | [graph.md](graph.md) | `decree graph`: the Mermaid documents and how to view them |
-| [observability.md](observability.md) | Shipping `events.jsonl` and script logs to Loki; traces: W3C Trace Context, `TRACEPARENT` and `traces.jsonl` for the OpenTelemetry Collector |
+| [observability.md](observability.md) | Shipping `events.jsonl` and script logs to Loki; the socket's event stream; traces: W3C Trace Context, `TRACEPARENT` and `traces.jsonl` for the OpenTelemetry Collector |
 | [standards.md](standards.md) | The standards and prior art decree draws from, and where it deviates |
 
 Related guides: [routers](../routers.md) (router machines for other models), [services](../services.md) (long-running services next to decree) and an [escalation ladder](../escalation.md) for a develop machine (rounds with a cheap agent, then Claude, then a person). What changed between releases is in the [changelog](../../CHANGELOG.md); the files below are versioned as [Versioning](#versioning) says.
@@ -77,7 +78,7 @@ Each building block has its own directory in `.decree/`:
 
 ```text
 .decree/
-  .gitignore                        # contains: inbox/, runs/, schema/, the .env* files but .env.example, attention/, process.log, cache/, ai-use.md, and machines/** but each machine's order/, graph.md and *.git.* files
+  .gitignore                        # contains: inbox/, runs/, schema/, the .env* files but .env.example, attention/, open/, keys/, process.log, daemon.sock, cache/, ai-use.md, and machines/** but each machine's order/, graph.md and *.git.* files
   inbox/                            # queued messages: *.md; files starting with "." are ignored
   runs/<message id>/                # one folder per run, created when the message is claimed
     message.md                      # the claimed message; decree mirrors frontmatter `state`
@@ -102,13 +103,18 @@ Each building block has its own directory in `.decree/`:
   .env                              # optional, never committed: KEY=value variables every script gets, secrets included (scripts.md, .env files)
   .env.<name>                       # optional, never committed: a machine's `env_file`, for that machine's scripts only
   .env.example                      # optional, committed: the template people copy to .env; decree never reads it
-  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps only cache/plugins/ there, its record of each plugin install (plugins.md)
+  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps cache/plugins/ there, its record of each plugin install (plugins.md), cache/slots/, the concurrency locks, and cache/queues/, the queue locks (machines.md), and cache/daemon.lock, the lock that decides which daemon owns daemon.sock (socket.md)
   archive/<name>/<time>.md          # written by `decree install`, never committed (its own .gitignore is `*`): what an install replaced, an installed copy edited in place (exported as a plugin file) or a plugin file, which `decree install <file>` restores (plugins.md)
   process.log                       # what `daemon` prints as runs go, its last 2 MiB, even with --quiet (cli.md, Output)
+  daemon.sock                       # the socket a running daemon listens on, removed when it exits; never committed (socket.md)
   attention/<id>.md                 # a run that needs a person: what happened and the command; one that holds stops its group's runs (cli.md, Attention)
+  open/<id>                          # empty: a run that has not finished, the runs a daemon pass reads; derived from the logs, safe to delete (messages.md, Open runs)
+  open/.gitignore                    # `*`: the folder ignores itself, written when decree creates it
+  keys/<sha256 of the key>           # an `idempotency_key` a message was queued with: the first id and the time, kept 24 hours; never committed (messages.md, Retries)
+  keys/.gitignore                    # `*`: the folder ignores itself, written when decree creates it
 ```
 
-`plugins/`, `system.md` and each machine's `order/`, `graph.md` and `state/**/*.git.*` are committed to git; `inbox/`, `runs/`, the rest of `machines/`, `cache/`, `archive/`, `process.log`, `attention/` and the `.env*` files but `.env.example` are not. A run folder may also hold `received/` (delivered replies, [Replies](messages.md#replies)), `request.json` and `reply.json` (in a router run, [Model](runs.md#model)).
+`plugins/`, `system.md` and each machine's `order/`, `graph.md` and `state/**/*.git.*` are committed to git; `inbox/`, `runs/`, the rest of `machines/`, `cache/`, `archive/`, `process.log`, `daemon.sock`, `attention/`, `open/`, `keys/` and the `.env*` files but `.env.example` are not. A run folder may also hold `received/` (delivered replies, [Replies](messages.md#replies)), `request.json` and `reply.json` (in a router run, [Model](runs.md#model)).
 
 ### No configuration file
 
@@ -139,6 +145,8 @@ Every file decree reads or writes, and every document a command prints with `--f
 | `plugin.schema.json` | The frontmatter of a plugin, `plugins/<name>.md`. | [plugins.md](plugins.md) |
 | `reply.schema.json` | The general shape of a router's `reply.json`. The `reply_schema` in each request stays the exact schema for that request. | [runs.md](runs.md#model) |
 | `cli/<command>.schema.json` | The document `decree <command> --format json` prints, for `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `pause` and `resume` (one file, `pause`), `graph`, `upgrade`, and `install`, `list` and `export` (one file, `plugin`). `status`'s `events` refer to `events.schema.json`. | [cli.md](cli.md#machine-readable-output) |
+
+Beside them, `schema/v1/openrpc.json` describes the daemon socket's methods in OpenRPC ([socket.md](socket.md)); it describes no file, so `decree install` does not copy it.
 
 The schemas describe shape; `decree check` stays the authority for meaning. The events, request and reply schemas list every field decree writes and allow no other, so decree's tests catch a field the reference does not document. A consumer should still ignore fields and event types it does not know, because `v1` may gain them.
 

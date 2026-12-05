@@ -1,0 +1,405 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "decree daemon socket",
+    "version": "1",
+    "description": "The methods a running `decree daemon` serves on `.decree/daemon.sock`: JSON-RPC 2.0, one JSON object per line (UTF-8, `\\n`-terminated), requests, notifications, responses and batches as the spec defines. A result with an `id` is sent only once the message is on disk, file and directory fsynced: it survives a crash. See docs/reference/socket.md."
+  },
+  "servers": [
+    {
+      "name": "daemon",
+      "url": "unix:.decree/daemon.sock",
+      "description": "A Unix domain socket in the project folder, owned by one daemon; connecting is the power to write `.decree/inbox/`, and no more."
+    }
+  ],
+  "methods": [
+    {
+      "name": "emit",
+      "summary": "Queue a new message, as `decree emit` does.",
+      "description": "Either `message`, the whole text `decree emit` would read on stdin (frontmatter naming a `machine`, then the body), or `machine` with optional `params` (typed as the machine's `data`) and `body`. The same checks as `decree emit` with no emitting run: the target machine, its typed params, its `queue` bound, `max_depth`. With an `idempotency_key` a message took within the last 24 hours, nothing is queued, whatever this message says, and the result is the first message's id with `duplicate: true`, even when the machine's queue is full: a sender that retries acks as it would have.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "message",
+          "description": "A whole message, or a body, as `decree emit` reads stdin. Not with `machine`, `params` or `body`.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "machine",
+          "description": "The target machine, as `--machine`.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "params",
+          "description": "The message's `params`, each of the type the machine's `data` gives it.",
+          "schema": { "type": "object" }
+        },
+        {
+          "name": "body",
+          "description": "The message's body, byte for byte.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "idempotency_key",
+          "description": "Names this request, as the `Idempotency-Key` HTTP header does: the message's `idempotency_key`, over its frontmatter's. A NATS sender gives its stream sequence or `Nats-Msg-Id`, an HTTP sender its `Idempotency-Key` header. One key names one request: a repeat within 24 hours queues nothing.",
+          "schema": { "type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[ -~]+$" }
+        },
+        { "$ref": "#/components/contentDescriptors/traceparent" },
+        { "$ref": "#/components/contentDescriptors/tracestate" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/emitted" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/QueueFull" },
+        { "$ref": "#/components/errors/InternalError" }
+      ],
+      "examples": [
+        {
+          "name": "a machine and a body",
+          "params": [
+            { "name": "machine", "value": "develop" },
+            { "name": "body", "value": "Add a --verbose flag.\n" }
+          ],
+          "result": { "name": "emitted", "value": { "id": "20261205T060511.812166Z-611573" } }
+        },
+        {
+          "name": "a retry with a key already taken",
+          "params": [
+            { "name": "machine", "value": "develop" },
+            { "name": "body", "value": "Add a --verbose flag.\n" },
+            { "name": "idempotency_key", "value": "orders.42" }
+          ],
+          "result": {
+            "name": "emitted",
+            "value": { "id": "20261205T060511.812166Z-611573", "duplicate": true }
+          }
+        }
+      ]
+    },
+    {
+      "name": "reply",
+      "summary": "Queue a reply to a waiting run, as `decree reply` does.",
+      "description": "The same checks as `decree reply`, including its refusal of a second reply to one wait id.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "to",
+          "description": "A wait id or a run id.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "event",
+          "description": "One of the options the wait offers.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "note",
+          "description": "The reply's body, as `-m`.",
+          "schema": { "type": "string" }
+        },
+        { "$ref": "#/components/contentDescriptors/traceparent" },
+        { "$ref": "#/components/contentDescriptors/tracestate" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/queued" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    },
+    {
+      "name": "retry",
+      "summary": "Make an interrupted or finished run pending again, as `decree retry` does.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "id",
+          "description": "The run id.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "state",
+          "description": "The atomic state it continues in, as `--state`.",
+          "schema": { "type": "string" }
+        }
+      ],
+      "result": {
+        "name": "retried",
+        "description": "The parent runs the retry redrove, nearest first: each had ended because of the retried run (or of a run it redrove) and waits on it again in its invoking state, as `decree retry` prints them. Empty when none.",
+        "schema": {
+          "type": "object",
+          "required": ["redriven"],
+          "additionalProperties": false,
+          "properties": {
+            "redriven": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "The ids of the parent runs redriven, nearest first."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    },
+    {
+      "name": "wake",
+      "summary": "Look at inbox/, attention/ and open/ now.",
+      "description": "Sent as a notification (no `id`), as `decree emit`, `reply`, `retry`, `cancel`, `pause` and `resume` send it after they write. Sent as a request, it is answered `{}`.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "woken",
+        "schema": { "type": "object", "additionalProperties": false }
+      }
+    },
+    {
+      "name": "credits",
+      "summary": "How many more messages each machine's queue takes now.",
+      "description": "A machine's credits are its `queue` less the messages waiting for it in `inbox/` (unclaimed, not replies), never below 0; a machine without `queue` has no bound, `null`, and a sender must bound itself. Credits are advice: an `emit` within them may still be refused `-32001` when another writer took the place first.",
+      "paramStructure": "by-name",
+      "params": [
+        { "$ref": "#/components/contentDescriptors/machines" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/credits" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ],
+      "examples": [
+        {
+          "name": "a bounded machine and an unbounded one",
+          "params": [],
+          "result": { "name": "credits", "value": { "machines": { "develop": 2, "notify": null } } }
+        }
+      ]
+    },
+    {
+      "name": "credits.watch",
+      "summary": "`credits`, then a `credits` notification on this connection each time they change.",
+      "description": "The same params and result as `credits`. From then on the daemon sends this connection the `credits` notification (`x-notifications`) with only the watched machines whose credits changed: a message queued by any writer, a message claimed, a machine's `queue` edited, a machine added or removed. Changes may be coalesced; act on the latest value. A second `credits.watch` on one connection replaces the first. The watch ends with the connection.",
+      "paramStructure": "by-name",
+      "params": [
+        { "$ref": "#/components/contentDescriptors/machines" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/credits" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    },
+    {
+      "name": "events.subscribe",
+      "summary": "Stream every run event as it is written, after replaying those from a cursor.",
+      "description": "The result is the position now. Then the daemon sends this connection an `event` notification (`x-notifications`) for every event appended to a run's events.jsonl, in each run's `seq` order, at least once: a client dedupes by `(run, event.seq)`. Without `after`, it starts with the events written after the subscribe; with `after`, it first replays every event on disk from that cursor (the runs in open/ and those that finished after it), then streams the live ones, with no gap between. `machines` keeps the runs whose root run's machine is one of them. A subscription holds at most 1024 notifications for a client that does not read; past that an `events.overflow` notification ends it, and the client subscribes again with its cursor. A second `events.subscribe` on one connection replaces the first; the subscription ends with the connection.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "after",
+          "description": "A cursor this daemon sent, in a result or a notification: replay every event from it first.",
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        },
+        {
+          "name": "machines",
+          "description": "Only the runs whose root run's machine is one of these; every run when absent. An unknown machine is `-32602`.",
+          "schema": { "type": "array", "items": { "type": "string" } }
+        }
+      ],
+      "result": {
+        "name": "subscribed",
+        "description": "The position now; with `after`, the cursor the replay starts from.",
+        "schema": {
+          "type": "object",
+          "required": ["cursor"],
+          "additionalProperties": false,
+          "properties": {
+            "cursor": { "$ref": "#/components/schemas/Cursor" },
+            "truncated": {
+              "const": true,
+              "description": "Present when no run still on disk reaches back to `after` (runs may have been pruned): what is still there is replayed."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    }
+  ],
+  "x-notifications": [
+    {
+      "name": "credits",
+      "summary": "Sent by the daemon to a connection that called `credits.watch`: the watched machines whose credits changed.",
+      "description": "`machines` holds each watched machine whose credits changed or that a reload added, with its new credits (`null`: no bound); a machine a reload removed is absent from `machines` and listed in `removed`, present only when one was. Sent no more often than the credits change; changes may be coalesced. OpenRPC 1.3 describes only client-called methods, so this server-to-client notification is a specification extension.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "machines",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/CreditsByMachine" }
+        },
+        {
+          "name": "removed",
+          "description": "Machines a reload removed, which are no longer watched until one of that name is added again.",
+          "schema": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": { "type": "string" }
+          }
+        }
+      ]
+    },
+    {
+      "name": "event",
+      "summary": "Sent by the daemon to a connection that called `events.subscribe`: one line of a run's events.jsonl.",
+      "description": "`event` is the line as written. Sent at least once, in each run's `seq` order; `(run, event.seq)` identifies it and is the dedupe key (for NATS JetStream, `Nats-Msg-Id: <run>:<seq>`). `cursor` is the position after it.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cursor",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        },
+        {
+          "name": "run",
+          "required": true,
+          "description": "The run's id.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "machine",
+          "required": true,
+          "description": "The machine of the run's root run: the run's own, unless it is a child run helping its parent's work.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "event",
+          "required": true,
+          "description": "The line of the run's events.jsonl, as written.",
+          "schema": { "$ref": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/events.schema.json" }
+        }
+      ]
+    },
+    {
+      "name": "events.overflow",
+      "summary": "Sent by the daemon to a subscriber 1024 notifications behind: the last on its subscription, which ends.",
+      "description": "`cursor` is that of the last event sent; `events.subscribe` with it as `after` replays the rest.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cursor",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        }
+      ]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Cursor": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A position in the event stream, opaque to a client, which sends it back as `after`. Every event whose `ts` is before it was sent on the connection before the notification that carried it, so a replay from it may repeat events near it and never skips one. A client dedupes by `(run, event.seq)`."
+      },
+      "CreditsByMachine": {
+        "type": "object",
+        "description": "Each machine's credits: how many more of its messages its `queue` takes now, or `null` for a machine without `queue` (no bound: the sender bounds itself).",
+        "additionalProperties": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "contentDescriptors": {
+      "machines": {
+        "name": "machines",
+        "description": "The machines to tell of; every machine when absent. An unknown machine is `-32602`.",
+        "schema": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "credits": {
+        "name": "credits",
+        "description": "Each named machine's credits.",
+        "schema": {
+          "type": "object",
+          "required": ["machines"],
+          "additionalProperties": false,
+          "properties": {
+            "machines": { "$ref": "#/components/schemas/CreditsByMachine" }
+          }
+        }
+      },
+      "emitted": {
+        "name": "emitted",
+        "description": "The new message's id, sent once it is on disk; or, with `duplicate: true`, the id of the message that took its `idempotency_key` within the last 24 hours, when nothing was queued.",
+        "schema": {
+          "type": "object",
+          "required": ["id"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6}$"
+            },
+            "duplicate": {
+              "const": true,
+              "description": "Present only when nothing was queued: `id` is the first message's."
+            }
+          }
+        }
+      },
+      "queued": {
+        "name": "queued",
+        "description": "The new message's id, sent once it is on disk.",
+        "schema": {
+          "type": "object",
+          "required": ["id"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6}$"
+            }
+          }
+        }
+      },
+      "traceparent": {
+        "name": "traceparent",
+        "description": "A W3C Trace Context `traceparent`: the new message's run joins this trace. An invalid one is left out.",
+        "schema": { "type": "string" }
+      },
+      "tracestate": {
+        "name": "tracestate",
+        "description": "A W3C Trace Context `tracestate`, kept only beside a valid `traceparent`.",
+        "schema": { "type": "string" }
+      }
+    },
+    "errors": {
+      "InvalidParams": {
+        "code": -32602,
+        "message": "Invalid params",
+        "data": "What was refused, as the command would say it: an unknown machine, a param of the wrong type, a stale wait id. Do not send the same request again."
+      },
+      "QueueFull": {
+        "code": -32001,
+        "message": "Queue full",
+        "data": { "machine": "<m>", "queue": "<the machine's queue bound>" }
+      },
+      "InternalError": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": "The I/O failure. Nothing was queued; the request may be sent again."
+      }
+    }
+  }
+}

@@ -63,7 +63,7 @@ A variable can come from four places. When two set the same name, the first in t
 | `DECREE_EVENT_FILE` | For a script invoke: absolute path of `runs/<id>/.event`, created empty before each attempt, where the script names its event ([Events from an invoke](#events-from-an-invoke)). Empty for `onentry` and `onexit` scripts and the `notify` script of a `reply` state, which produce no events. |
 | `DECREE_PARENT` | In a child run: the parent run's id. Empty otherwise. |
 | `DECREE_PARENT_RUN_DIR` | In a child run: absolute path of the parent run's directory, `runs/<parent>/`. Empty otherwise. |
-| `DECREE_ROOT_RUN_DIR` | Absolute path of the directory of the root run: the run that started this piece of work. A child run of a `machine` or `model` invoke helps its parent's work, so its root is its parent's: in a grandchild, the grandparent's. A run that starts work of its own is its own root, though it may have a `parent`: a top-level run, a message a script queued with `decree emit`, and the child of a `machine: { message }` invoke, such as an order file's run ([Sub-machines](runs.md#sub-machines)). There it equals `DECREE_RUN_DIR`. |
+| `DECREE_ROOT_RUN_DIR` | Absolute path of the directory of the root run: the run that started this piece of work. A child run of a `machine` or `model` invoke helps its parent's work, so its root is its parent's: in a grandchild, the grandparent's. A run that starts work of its own is its own root, though it may have a `parent`: a top-level run, such as an order file's run, a message a script queued with `decree emit`, and the child of a `machine: { message }` invoke ([Sub-machines](runs.md#sub-machines)). There it equals `DECREE_RUN_DIR`. |
 | `DECREE_REQUEST` | In a router run: absolute path of the request JSON ([Model](runs.md#model)). Empty otherwise. |
 | `DECREE_REPLY` | In a router run: absolute path where the reply JSON must be written. Empty otherwise. |
 | `DECREE_WAIT_ID` | For the `notify` script of a `reply` state: the wait id a reply must name. Empty otherwise. |
@@ -277,4 +277,13 @@ decree emit --machine feature <<'EOF'
 ## Constraints
 ## Acceptance Criteria
 EOF
+```
+
+`decree emit` in a script exits 75 (sysexits.h `EX_TEMPFAIL`) when the target machine's `queue` is full ([Concurrency](machines.md#concurrency)), and 1 when the message is invalid, so a script can tell the two apart: 75 means nothing was queued and the same message may be sent again later; 1 means it never will be. With `set -e`, either ends the script, which takes `error`; to handle a full queue in the machine instead (a `full` transition to a state that waits and emits again, say), test the code:
+
+```bash
+code=0
+"${DECREE}" emit --machine publish < "$DECREE_RUN_DIR/issue.md" || code=$?
+if [ "$code" -eq 75 ]; then echo full > "$DECREE_EVENT_FILE"; exit 0; fi
+exit "$code"
 ```

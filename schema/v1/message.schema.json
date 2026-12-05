@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/message.schema.json",
   "title": "decree message frontmatter",
-  "description": "The YAML frontmatter of a decree message: an inbox message (.decree/inbox/*.md), a cron file (.decree/machines/<name>/cron/*.md, whose `machine` defaults to <name>) or an order file (.decree/machines/<name>/order/*.md). The body below the frontmatter is the task, in markdown; decree never changes it. A message has one of two shapes: a message that starts a run of a machine (`machine`, with `params`), or a reply to a run waiting in a `reply` state (`to` and `event`). Any other key is kept as written and ignored by decree. `decree check` checks the rest (M1-M3): that the machine exists, that `params` fit its `data`, and that a cron expression parses. Reference: docs/reference/messages.md.",
+  "description": "The YAML frontmatter of a decree message: an inbox message (.decree/inbox/*.md), a cron file (.decree/machines/<name>/cron/*.md, whose `machine` defaults to <name>) or an order file (.decree/machines/<name>/order/*.md). The body below the frontmatter is the task, in markdown; decree never changes it. A message has one of two shapes: a message that starts a run of a machine (`machine`, with `params`), or a reply to a run waiting in a `reply` state (`to` and `event`). Any other key is kept as written and ignored by decree. `decree check` checks the rest (M1-M3): that the machine exists, that `params` fit its `data`, that an `idempotency_key` is 1 to 255 printable ASCII characters, and that a cron expression parses. Reference: docs/reference/messages.md.",
   "type": "object",
   "properties": {
     "id": {
@@ -65,6 +65,14 @@
       "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_]+)*$",
       "description": "In a reply: the event to deliver, one of the waiting state's options.",
       "examples": ["approve"]
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[ -~]+$",
+      "description": "The sender's name for this request, 1 to 255 printable ASCII characters, as the IETF `Idempotency-Key` HTTP header names one. A message with a key a message took within the last 24 hours is not queued: `decree emit` and the socket's `emit` answer with the first message's id, and a file written into inbox/ becomes a failed `invalid_message` run naming it. One key names one request; a reply takes none. Set by the sender (`decree emit --idempotency-key`, the socket's `idempotency_key`), kept in the message (docs/reference/messages.md, Retries).",
+      "examples": ["orders.42"]
     },
     "cron": {
       "type": "string",

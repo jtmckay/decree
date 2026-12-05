@@ -6,6 +6,8 @@ use crate::layout::DECREE_DIR;
 pub const EXIT_SUCCESS: i32 = 0;
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
+/// sysexits.h `EX_TEMPFAIL`: a machine's queue is full; try again later (docs/reference/cli.md).
+pub const EXIT_TEMPFAIL: i32 = 75;
 /// SIGINT or SIGTERM stopped the run (docs/reference/cli.md).
 const EXIT_INTERRUPTED: i32 = 130;
 
@@ -37,6 +39,16 @@ pub enum DecreeError {
     #[error("interrupted")]
     Interrupted,
 
+    /// A new message for a machine whose `queue` is full (`crate::admission`): nothing was
+    /// queued, and the same message may be sent again later (exit 75, `EX_TEMPFAIL`).
+    #[error("machine `{machine}`'s queue is full ({waiting} waiting); try again later")]
+    QueueFull {
+        machine: String,
+        waiting: usize,
+        /// The machine's `queue`.
+        bound: usize,
+    },
+
     /// A command line that cannot run, as clap's own usage errors (exit 2).
     #[error("{0}")]
     Usage(String),
@@ -51,6 +63,7 @@ impl DecreeError {
         match self {
             DecreeError::AlreadyInitialized | DecreeError::Usage(_) => EXIT_USAGE,
             DecreeError::Interrupted => EXIT_INTERRUPTED,
+            DecreeError::QueueFull { .. } => EXIT_TEMPFAIL,
             _ => EXIT_FAILURE,
         }
     }

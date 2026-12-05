@@ -9,19 +9,14 @@ use std::sync::Arc;
 
 use crate::cli::Format;
 use crate::commands::check::Project;
-use crate::commands::emit::print_queued;
+use crate::commands::emit::{print_queued, set_trace};
 use crate::commands::process::context;
 use crate::error::DecreeError;
 use crate::layout::{DECREE_DIR, INBOX_DIR};
 use crate::message::{self, Message};
 use crate::reply;
 
-/// Run `decree reply`: check that the run is waiting and accepts `event`, so mistakes fail
-/// at once, then queue the reply with the note as its body. Prints the reply's id. A reply
-/// to a run id may also be queued while the run is `active` or `pending` (it will wait
-/// again), when a `reply` state of its machine takes `event`: it is delivered once the run
-/// waits, as replies to one run are, in the order they were queued. Only a second reply to
-/// the same wait id is refused, since one wait takes one reply.
+/// Run `decree reply`: queue the reply (`reply`) and print its id.
 pub fn run(
     project_root: &Path,
     target: &str,
@@ -30,7 +25,27 @@ pub fn run(
     format: Format,
 ) -> Result<(), DecreeError> {
     let project = Project::load(project_root)?;
-    let ctx = context(project_root, &project, Arc::new(AtomicBool::new(false)));
+    let id = reply(project_root, &project, target, event, note, None)?;
+    print_queued(&id, format)
+}
+
+/// Check that the run is waiting and accepts `event`, so mistakes fail at once, then queue
+/// the reply with the note as its body, and `trace` (a `traceparent` and `tracestate`) as
+/// `decree emit` sets them: the one function `decree reply` and the socket's `reply` share.
+/// Returns the reply's id. A reply to a run id may also be queued while the run is
+/// `active` or `pending` (it will wait again), when a `reply` state of its machine takes
+/// `event`: it is delivered once the run waits, as replies to one run are, in the order
+/// they were queued. Only a second reply to the same wait id is refused, since one wait
+/// takes one reply.
+pub(crate) fn reply(
+    project_root: &Path,
+    project: &Project,
+    target: &str,
+    event: &str,
+    note: Option<&str>,
+    trace: Option<(Option<&str>, Option<&str>)>,
+) -> Result<String, DecreeError> {
+    let ctx = context(project_root, project, Arc::new(AtomicBool::new(false)));
     // The inbox before the run: a reply gone from `inbox/` by now was delivered under the
     // run's lock, so the check below sees the run `active` or no longer waiting.
     let queued = reply::queued(&project.decree_dir.join(INBOX_DIR))?;
@@ -68,6 +83,8 @@ pub fn run(
     let mut message = Message::new(body);
     message.set("to", target);
     message.set("event", event);
-    let id = message::queue(&project.decree_dir, &mut message)?;
-    print_queued(&id, format)
+    if let Some((traceparent, tracestate)) = trace {
+        set_trace(&mut message, traceparent, tracestate);
+    }
+    Ok(message::queue(&project.decree_dir, &mut message)?)
 }

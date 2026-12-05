@@ -18,7 +18,7 @@ scripts:
     #!/usr/bin/env bash
     # decree_prune's only script: delete .decree/runs/<id>/ for every finished run (its last event
     # is `run_finished`) whose `run_finished` is older than PRUNE_OLDER_THAN, a duration
-    # (30d, 12h, 90m, 90s; default 30d), and its file in .decree/attention/. Never deleted:
+    # (30d, 12h, 90m, 90s; default 30d), and its files in .decree/attention/ and .decree/open/. Never deleted:
     # a run that is not finished; a child run (its message.md has `parent`) whose parent still
     # exists and is not finished, since the parent may still read it; a run whose .lock names
     # a live process. Machines' state/ folders are never touched. With PRUNE_DRY_RUN=1 it
@@ -57,7 +57,7 @@ scripts:
         echo "would prune ${id}  ${machine}  ${state}  finished ${ts}"
       else
         rm -rf "${dir}"
-        rm -f ".decree/attention/${id}.md"
+        rm -f ".decree/attention/${id}.md" ".decree/open/${id}"
         echo "pruned ${id}  ${machine}  ${state}  finished ${ts}"
       fi
       pruned=$((pruned + 1))

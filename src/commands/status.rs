@@ -178,7 +178,7 @@ fn overview(
     let mut groups: Vec<(RunStatus, Row)> = Vec::new();
     let mut finished: BTreeMap<String, Vec<Row>> = BTreeMap::new();
     // What the files in `.decree/attention/` hold: a held machine's runs and messages wait.
-    let holds = attention::holds(ctx, false)?;
+    let holds = attention::holds(ctx)?;
     let held = |machine: &str| {
         !holds.all.is_empty()
             || holds
@@ -252,6 +252,17 @@ fn overview(
             machine.map_or(!holds.all.is_empty(), |m| held(&m))
         })
         .collect();
+    // Each machine with a `queue` bound: how many of its messages wait, against it
+    // (docs/reference/machines.md, Concurrency).
+    let waiting = crate::admission::waiting(&project.decree_dir)?;
+    let bounded: BTreeMap<&str, (usize, usize)> = project
+        .machines
+        .values()
+        .filter_map(|m| {
+            let n = m.queue_bound()?;
+            Some((m.id.as_str(), (waiting.get(&m.id).copied().unwrap_or(0), n)))
+        })
+        .collect();
     // The files that hold the queue first, each group by name.
     let mut attention = attention::list(&ctx.project_root)?;
     attention.sort_by_key(|e| !e.holds());
@@ -318,7 +329,14 @@ fn overview(
             "attention": attention.iter().map(attention::Entry::json).collect::<Vec<_>>(),
             "counts": counts,
             "runs": runs,
-            "queued": { "inbox": inbox, "held": held_inbox },
+            "queued": {
+                "inbox": inbox,
+                "held": held_inbox,
+                "bounded": bounded
+                    .iter()
+                    .map(|(m, (w, n))| (m.to_string(), json!({ "waiting": w, "queue": n })))
+                    .collect::<serde_json::Map<String, Value>>(),
+            },
             "executing": executing
                 .iter()
                 .map(|(m, n)| (m.to_string(), entry(m, *n)))
@@ -385,6 +403,13 @@ fn overview(
     println!("{}", "Queued:".bold());
     for (label, files) in [(format!("{INBOX_DIR}/: {}", inbox.len()), &inbox)] {
         println!("  {label}");
+        if !bounded.is_empty() {
+            let each: Vec<String> = bounded
+                .iter()
+                .map(|(m, (w, n))| format!("{m} {w}/{n}"))
+                .collect();
+            println!("    bounded: {}", each.join(", "));
+        }
         // The next to run come first.
         let more = if all {
             0

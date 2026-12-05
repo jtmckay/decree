@@ -267,7 +267,14 @@ pub fn create_run_dir(decree_dir: &Path) -> Result<(String, PathBuf), MessageErr
         }
     })?;
     let dir = runs.join(&id);
+    mark_open(decree_dir, &id)?;
     Ok((id, dir))
+}
+
+/// Write `.decree/open/<id>` for the run folder just created (docs/reference/messages.md,
+/// Open runs).
+fn mark_open(decree_dir: &Path, id: &str) -> Result<(), MessageError> {
+    crate::open::add(decree_dir, id).map_err(io_err(&crate::open::dir(decree_dir).join(id)))
 }
 
 /// A new message id (docs/reference/messages.md, Frontmatter keys): the UTC time to the
@@ -315,6 +322,7 @@ pub fn queue(decree_dir: &Path, message: &mut Message) -> Result<String, Message
     std::fs::create_dir_all(&inbox).map_err(io_err(&inbox))?;
     let id = new_id(decree_dir, |_| Ok(true))?;
     write_queued(&inbox, &id, message)?;
+    crate::socket::look(decree_dir);
     Ok(id)
 }
 
@@ -329,7 +337,49 @@ fn write_queued(inbox: &Path, id: &str, message: &mut Message) -> Result<(), Mes
         }
     }
     message.frontmatter = frontmatter;
-    message.write(&inbox.join(format!("{id}.md")))
+    write_durable(&inbox.join(format!("{id}.md")), &message.to_bytes())
+        .map_err(|(path, source)| MessageError::Io { path, source })
+}
+
+/// `write_replace`, durable against a crash or a power loss, as Maildir delivery is: the
+/// temp file is `fsync`ed before the rename, and the directory after it, so once this
+/// returns the file is on disk under its name (docs/reference/socket.md, Durability).
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), (PathBuf, io::Error)> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| (tmp.clone(), e))?;
+    file.write_all(bytes).map_err(|e| (tmp.clone(), e))?;
+    sync(&file, &tmp).map_err(|e| (tmp.clone(), e))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| (path.to_path_buf(), e))?;
+    let dir_file = std::fs::File::open(dir).map_err(|e| (dir.to_path_buf(), e))?;
+    sync(&dir_file, dir).map_err(|e| (dir.to_path_buf(), e))
+}
+
+/// `fsync` `file`, opened from `path`. Under test, each path synced is recorded on this
+/// thread (`synced`), the seam that shows a queued message is made durable.
+fn sync(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = path;
+    file.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The paths `sync` synced on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn synced() -> Vec<PathBuf> {
+    SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
 /// The frontmatter key that records the name a file had when it arrived in `inbox/`, set
@@ -395,7 +445,10 @@ pub fn is_queued(decree_dir: &Path, file: &str) -> bool {
 /// in order of modification time, then name. Its `id`, `state`, `trigger` and `arrived_as`
 /// are dropped, `id` set first and `arrived_as` set to its name; then it is
 /// renamed to `inbox/<id>.md`.
-/// A file whose frontmatter does not parse is renamed unchanged. Only one process does
+/// A file whose frontmatter does not parse is renamed unchanged. A file with an
+/// `idempotency_key` no message has taken in 24 hours records it for its new id, holding
+/// `keys/.lock` (`idempotency`), so a later message with that key is a duplicate; one whose
+/// key was taken is renamed as any other, and its claim rejects it. Only one process does
 /// this at a time, holding `inbox/.lock`; while another holds it, nothing is renamed.
 /// Returns (old name, new name) for each file renamed.
 pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> {
@@ -425,14 +478,17 @@ pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> 
     }
     arrivals.sort();
     let mut renamed = Vec::new();
+    let mut keys: Option<crate::idempotency::Keys> = None;
     for (_, name) in arrivals {
         let path = inbox.join(&name);
         let id = new_id(decree_dir, |_| Ok(true))?;
         let target = inbox.join(format!("{id}.md"));
+        let mut key = None;
         // Rewritten in place first: a crash before the rename leaves a file that is not
         // queued, so the next pass gives it an id again.
         match Message::read(&path) {
             Ok(mut message) => {
+                key = crate::idempotency::key_of(&message).map(String::from);
                 let mut frontmatter = Mapping::new();
                 frontmatter.insert("id".into(), id.as_str().into());
                 frontmatter.insert(ARRIVED_AS.into(), name.as_str().into());
@@ -454,9 +510,24 @@ pub fn arrive(decree_dir: &Path) -> Result<Vec<(String, String)>, MessageError> 
         }
         match std::fs::rename(&path, &target) {
             Ok(()) => renamed.push((name, format!("{id}.md"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(io_err(&path)(e)),
         }
+        if let Some(key) = key {
+            let held = match keys.take() {
+                Some(held) => held,
+                None => crate::idempotency::Keys::lock(decree_dir)?,
+            };
+            let now = Utc::now();
+            if held.get(&key, now)?.is_none() {
+                held.put(&key, &id, now)?;
+            }
+            keys = Some(held);
+        }
+    }
+    // A file another process placed here: watchers of the credits hear of it now.
+    if !renamed.is_empty() {
+        crate::socket::look(decree_dir);
     }
     Ok(renamed)
 }
@@ -514,7 +585,10 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
             std::fs::create_dir_all(&runs).map_err(io_err(&runs))?;
             let dir = runs.join(id);
             match std::fs::create_dir(&dir) {
-                Ok(()) => (id.clone(), dir),
+                Ok(()) => {
+                    mark_open(decree_dir, id)?;
+                    (id.clone(), dir)
+                }
                 // Another process created the folder and is about to rename the file.
                 Err(e)
                     if e.kind() == io::ErrorKind::AlreadyExists
@@ -540,13 +614,15 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
     };
     let target = run_dir.join(MESSAGE_FILE);
     match std::fs::rename(&path, &target) {
-        Ok(()) => {}
+        Ok(()) => crate::socket::look(decree_dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let _ = std::fs::remove_dir(&run_dir);
+            let _ = crate::open::remove(decree_dir, &id);
             return Ok(None);
         }
         Err(e) => {
             let _ = std::fs::remove_dir(&run_dir);
+            let _ = crate::open::remove(decree_dir, &id);
             return Err(io_err(&path)(e));
         }
     }
@@ -699,7 +775,7 @@ fn io_err(path: &Path) -> impl FnOnce(io::Error) -> MessageError + '_ {
     }
 }
 
-/// docs/reference/messages.md, Lifecycle step 3: the message names a machine (`machine`) that exists, and its `params` fit that machine's `data`.
+/// docs/reference/messages.md, Lifecycle step 3: the message names a machine (`machine`) that exists, its `params` fit that machine's `data`, and its `idempotency_key`, if any, is a key (`idempotency::problem`).
 /// `machine_ids` holds every machine, `machines` those that loaded; a machine that fails to
 /// load is reported on its own, so its `params` are not checked. Returns the machine name,
 /// or every error as `(file line, message)`.
@@ -718,10 +794,13 @@ pub fn validate(
     if !machine_ids.contains(name) {
         return Err(vec![(line, format!("unknown machine `{name}`"))]);
     }
-    let errors = machines
+    let mut errors = machines
         .get(name)
         .map(|m| check_params(msg, m))
         .unwrap_or_default();
+    if let Some(problem) = crate::idempotency::frontmatter_problem(msg) {
+        errors.push((msg.line_of(crate::idempotency::KEY), problem));
+    }
     if errors.is_empty() {
         Ok(name.to_string())
     } else {
@@ -981,6 +1060,13 @@ mod tests {
         // The loser leaves no run folder behind.
         let runs = std::fs::read_dir(decree.join("runs")).unwrap().count();
         assert_eq!(runs, won.len());
+        // Nor a file in `open/`: the winner's run is open.
+        let open: Vec<String> = std::fs::read_dir(decree.join("open"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != crate::layout::GITIGNORE_FILE)
+            .collect();
+        assert_eq!(open, won.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
         assert!(!decree.join("inbox/a.md").exists());
         won.len()
     }
@@ -1006,6 +1092,10 @@ mod tests {
             "---\nid: run-b\n---\nbody\r\n"
         );
         assert_eq!(c.message.unwrap().body, "body\r\n");
+        assert!(
+            decree.join("open/run-b").is_file(),
+            "the claimed run is open"
+        );
         assert!(claim(&decree, "b.md").unwrap().is_none());
     }
 
@@ -1022,6 +1112,9 @@ mod tests {
         let bad = claim(&decree, "d.md").unwrap().unwrap();
         assert!(is_valid_id(&bad.id) && bad.id != "../escape");
         assert!(bad.id_problem.unwrap().starts_with("`id` must be"));
+        for id in ["run-c", again.id.as_str(), bad.id.as_str()] {
+            assert!(decree.join("open").join(id).is_file(), "{id} is open");
+        }
     }
 
     #[test]
@@ -1076,6 +1169,26 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort();
         assert_eq!(sorted, ids);
+    }
+
+    /// The seam for durability: a queued message's temp file is synced, then, after the
+    /// rename, `inbox/` itself, in that order.
+    #[test]
+    fn queue_fsyncs_the_file_then_the_inbox_directory() {
+        let dir = TempDir::new().unwrap();
+        let decree = dir.path().join(".decree");
+        synced();
+        let id = queue(&decree, &mut Message::new("b")).unwrap();
+        let inbox = decree.join("inbox");
+        assert_eq!(
+            synced(),
+            [inbox.join(format!(".{id}.md.tmp")), inbox.clone()]
+        );
+        // A reply goes through the same writer.
+        let mut reply = Message::new("");
+        reply.set("to", "x");
+        let id = queue(&decree, &mut reply).unwrap();
+        assert_eq!(synced(), [inbox.join(format!(".{id}.md.tmp")), inbox]);
     }
 
     #[test]
@@ -1180,6 +1293,37 @@ mod tests {
             assert!(is_queued(&decree, name), "{name}");
         }
         assert!(arrive(&decree).unwrap().is_empty());
+    }
+
+    #[test]
+    fn arrive_records_a_new_key_for_the_new_id_and_keeps_a_taken_one() {
+        use crate::idempotency::Keys;
+        let dir = TempDir::new().unwrap();
+        let decree = inbox(
+            &dir,
+            "a.md",
+            "---\nmachine: x\nidempotency_key: k\n---\na\n",
+        );
+        inbox(
+            &dir,
+            "b.md",
+            "---\nmachine: x\nidempotency_key: k\n---\nb\n",
+        );
+        inbox(
+            &dir,
+            "r.md",
+            "---\nto: x.w1\nevent: go\nidempotency_key: r\n---\n",
+        );
+        set_mtime(&decree.join("inbox/a.md"), 1000);
+        set_mtime(&decree.join("inbox/b.md"), 2000);
+        let renamed = arrive(&decree).unwrap();
+        let first = renamed[0].1.strip_suffix(".md").unwrap();
+        assert_eq!(renamed[0].0, "a.md");
+        let keys = Keys::lock(&decree).unwrap();
+        // The first to arrive holds the key; the second is left for its claim to reject.
+        assert_eq!(keys.get("k", Utc::now()).unwrap().unwrap().id, first);
+        // A reply takes no key.
+        assert_eq!(keys.get("r", Utc::now()).unwrap(), None);
     }
 
     #[test]
