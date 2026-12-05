@@ -32,6 +32,7 @@ pub fn run(
     quiet: bool,
     select: &Select,
 ) -> Result<(), DecreeError> {
+    crate::filesystem::start_notice(project_root);
     let mut plugin_notes = std::collections::BTreeSet::new();
     plugin_notices(project_root, &mut plugin_notes, "decree daemon: ");
     let project = Project::load(project_root)?;

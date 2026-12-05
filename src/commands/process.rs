@@ -42,6 +42,7 @@ use crate::slots::SlotGuard;
 /// files, then works until only a person or a program can move a run on. Unless `quiet`,
 /// each run's output is printed as it goes (`commands::report`).
 pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), DecreeError> {
+    crate::filesystem::start_notice(project_root);
     let mut plugin_notes = BTreeSet::new();
     plugin_notices(project_root, &mut plugin_notes, "");
     let project = Project::load(project_root)?;

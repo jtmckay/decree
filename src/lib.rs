@@ -9,6 +9,7 @@ pub(crate) mod dotenv;
 pub(crate) mod duration;
 pub(crate) mod error;
 pub(crate) mod events;
+pub(crate) mod filesystem;
 pub(crate) mod filter;
 pub(crate) mod graph;
 pub(crate) mod interpreter;

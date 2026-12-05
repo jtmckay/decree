@@ -100,6 +100,23 @@ Ctrl-C (SIGINT) or SIGTERM interrupts every run executing (machines run at once)
 
 `decree pause` holds the queue and lets the runs going now finish ([D93](../decisions.md#d93-decree-pause-and-decree-resume)), as `docker pause` and `unpause` do, and Sidekiq's quiet: it writes `.decree/attention/pause.md`, which holds the queue like any holding file ([Attention](#attention)). The daemon keeps running. The run going now is not interrupted: it goes on until it reaches a final state or waits. Then `daemon --once` prints the file and exits 1, and one started while the file exists starts nothing; `daemon` prints it once and goes on polling. `decree resume` deletes the file: the next `daemon --once` runs the queue, and a running `daemon` goes on without a restart. The file is the whole of it, so a pause reaches every daemon of the project, and deleting the file resumes as `decree resume` does. `decree retry <id>` leaves `pause.md`: the retried run waits as `pending` until `decree resume`.
 
+## Where decree runs
+
+decree's concurrency slots and [run locks](messages.md#run-lock) rely on `flock`, and on `link` and `rename` being atomic and seen at once by every process sharing the project ([Concurrency](machines.md#concurrency)). A local filesystem gives that. NFS (v3's lock daemon in particular), SMB/CIFS and FUSE mounts may not across hosts, and a lost or unshared lock lets two processes step one run. `.decree/daemon.sock` is local to one host too ([The socket](#the-socket)).
+
+- **Keep `.decree/` on a local disk.** Run decree in a project folder on a disk of the host it runs on.
+- **Back up to network storage, not from it.** Copy the project (its committed files and, if wanted, `.decree/runs/`) to network storage with standard tools: `rsync`, `restic`, a filesystem snapshot. Never run a second daemon against the copy: it would take the same messages and step the same runs as the first.
+- **Containers on one host may share `.decree/`.** A bind mount or a volume shared by containers on one host is the host's filesystem, so its locks hold across them, and the socket works across them: a client in one container reaches the daemon in another, as the same user or a member of `inbox/`'s group ([socket.md](socket.md#access)).
+- **Several hosts each need their own project folder.** Give each host its own clone, with its own `.decree/`; send work between them through something made for it (a message broker, a git remote), not a shared mount.
+
+`decree daemon` and `decree daemon --once` read the filesystem type of `.decree/` with `statfs` at each start (`f_type` on Linux, `f_fstypename` on macOS and the BSDs). On NFS, SMB/CIFS, FUSE or another network filesystem they print, once, on stderr:
+
+```text
+decree daemon: .decree/ is on <type>; locks across hosts are not guaranteed there. Keep .decree/ on a local disk (docs/reference/cli.md#where-decree-runs)
+```
+
+and run as usual. It is information: no flag silences it and none changes what decree does. An unknown type, or a failed `statfs`, prints nothing. decree does not probe by watching a test file change: on NFS a host sees its own writes at once, but not another host's.
+
 ## Edits while running
 
 `daemon` reads the machines and the `.env` files again before each run, and prints once each plugin that is not installed as its file says, installing nothing ([plugins.md](plugins.md#installing)), so an edit applies to the next run without a restart. A run already going keeps its machine until it finishes, waits or is interrupted; a run that continues later, after a reply, a `timeout` or `decree retry`, uses the machine as it is then, so a state it is in must still exist.
