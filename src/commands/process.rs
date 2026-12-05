@@ -56,7 +56,7 @@ pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), Decr
     if listening.server.is_none() {
         report::notice(format!("decree daemon: {}", listening.line));
     }
-    let _server = listening.server;
+    let _listening = listening;
     let result = reporting(&mut pipeline, &observer_ctx, quiet, |pipeline| {
         pipeline.recover()?;
         crate::commands::daemon::fire_cron_jobs(

@@ -1,7 +1,8 @@
 //! The daemon's socket, `.decree/daemon.sock` (docs/reference/socket.md): JSON-RPC 2.0, one
 //! object per line. A message queued over it, or by `decree emit` (which sends `wake`), starts
 //! its run at once, not at the next poll; `reply` continues a waiting run; refusals carry the
-//! spec's codes and decree's `-32001`; one daemon owns the socket and a stale one is replaced.
+//! spec's codes and decree's `-32001`; one daemon owns the socket, decided by a lock on
+//! `cache/daemon.lock`, and replaces a stale one.
 //! Every result, and every `credits`, `event` and `events.overflow` notification, is validated
 //! against `schema/v1/openrpc.json` (an `event`'s `event` against `events.schema.json`). Each daemon polls every hour, so a run that starts within a
 //! second was woken, and a notification within a second was sent by the credits monitor.
@@ -177,6 +178,13 @@ impl Project {
 
     /// Start `decree daemon` with `args`; returns once it printed its first two lines.
     fn daemon(&self, args: &[&str]) -> Daemon {
+        let mut daemon = self.spawn_daemon(args);
+        daemon.read_head();
+        daemon
+    }
+
+    /// Start `decree daemon` with `args`, without waiting for it to print anything.
+    fn spawn_daemon(&self, args: &[&str]) -> Daemon {
         let mut child = self
             .cmd(&[&["daemon"], args].concat())
             .stdout(Stdio::piped())
@@ -193,19 +201,11 @@ impl Project {
                 }
             }
         });
-        let mut daemon = Daemon {
+        Daemon {
             child,
             lines,
             head: Vec::new(),
-        };
-        for _ in 0..2 {
-            let line = daemon
-                .lines
-                .recv_timeout(Duration::from_secs(20))
-                .expect("the daemon printed its start lines");
-            daemon.head.push(line);
         }
-        daemon
     }
 }
 
@@ -217,6 +217,17 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// Wait for its first two lines, into `head`.
+    fn read_head(&mut self) {
+        for _ in 0..2 {
+            let line = self
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the daemon printed its start lines");
+            self.head.push(line);
+        }
+    }
+
     /// SIGTERM it and wait for it to exit.
     fn stop(&mut self) {
         // SAFETY: sends SIGTERM to the daemon this test spawned.
@@ -954,6 +965,76 @@ fn one_daemon_owns_the_socket_and_a_stale_one_is_replaced() {
     );
     let mut client = Client::connect(&p.socket());
     assert_eq!(client.ok("wake", json!({})), json!({}));
+}
+
+/// The pid of the process listening on the other end of `stream` (`SO_PEERCRED`).
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `ucred` is plain data, for which all zeros is a valid value.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: getsockopt writes at most `len` bytes into `cred`, which is that size.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.pid as u32)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
+/// AC: a stale socket file left by a crash, and two daemons started at the same moment,
+/// repeated: exactly one listens (the one holding `cache/daemon.lock`), a client at the path
+/// reaches that one, and when the other exits the socket is still there and still answers.
+/// Deciding by connect-then-delete fails this: both see the stale socket refuse, and the
+/// second to delete removes the first's live socket.
+#[test]
+fn two_daemons_started_together_after_a_crash_leave_one_live_socket() {
+    let p = Project::new(5);
+    let listening = "decree daemon: listening on .decree/daemon.sock";
+    let served = "decree daemon: .decree/daemon.sock is served by another daemon; this one polls";
+    for round in 0..5 {
+        // A crash leaves the file, which refuses connections.
+        drop(std::os::unix::net::UnixListener::bind(p.socket()).unwrap());
+        let mut a = p.spawn_daemon(&["--interval", "1h"]);
+        let mut b = p.spawn_daemon(&["--interval", "1h"]);
+        a.read_head();
+        b.read_head();
+        let (owner, mut other) = match (a.head[1].as_str(), b.head[1].as_str()) {
+            (l, s) if l == listening && s == served => (a, b),
+            (s, l) if l == listening && s == served => (b, a),
+            heads => panic!("round {round}: not exactly one listens: {heads:?}"),
+        };
+        // The owner's lock is decree's, in `cache/`; `inbox/` holds messages only.
+        assert!(p.decree().join("cache/daemon.lock").exists());
+        assert!(!p.decree().join("inbox/.daemon.lock").exists());
+        let mut client = Client::connect(&p.socket());
+        assert_eq!(client.ok("wake", json!({})), json!({}));
+        if let Some(pid) = peer_pid(&client.writer) {
+            assert_eq!(pid, owner.child.id(), "round {round}: reached the other");
+        }
+        other.stop();
+        assert!(
+            p.socket().exists(),
+            "round {round}: the other removed the socket"
+        );
+        let mut client = Client::connect(&p.socket());
+        assert_eq!(client.ok("wake", json!({})), json!({}));
+        drop(owner);
+        assert!(
+            !p.socket().exists(),
+            "round {round}: the owner leaves no socket"
+        );
+    }
 }
 
 /// Connecting is the power to write `inbox/`: the socket is never open to others, and the

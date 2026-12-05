@@ -47,11 +47,12 @@ pub fn run(
         select,
     )?;
     pipeline.plugin_notes = plugin_notes;
-    // The socket lives as long as `listening`: dropping it at the end removes it.
+    // The socket and its owner's lock live as long as `_listening`: dropping it at the end
+    // removes the socket, then frees the lock.
     let listening = socket::listen(project_root, pipeline.project(), pipeline.waker());
     println!("decree daemon: polling every {}s", interval.as_secs());
     println!("decree daemon: {}", listening.line);
-    let _server = listening.server;
+    let _listening = listening;
     reporting(&mut pipeline, &observer_ctx, quiet, |pipeline| {
         poll(project_root, pipeline, &shutdown, interval)
     })

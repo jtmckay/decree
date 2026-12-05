@@ -7,8 +7,9 @@
 //! each machine's `queue` can still take). A result with an `id` is sent once the message is
 //! on disk (`message::queue`).
 //!
-//! One daemon per project owns the socket: one that finds another answering polls without
-//! it. The socket's mode lets connect exactly those who may write `inbox/`.
+//! One daemon per project owns the socket: the one holding the exclusive `flock` on
+//! `cache/daemon.lock`, taken at start and held until it exits, as `flock(1)` and daemons
+//! that lock their pidfile do. One that cannot take it polls without the socket. The socket's mode lets connect exactly those who may write `inbox/`.
 //!
 //! Each connection is served on its own thread, requests in the order received, so a slow
 //! client never delays a run. A request that queued something, and every `wake`, wakes the
@@ -28,6 +29,7 @@
 //! at each tick and nudge while a connection subscribes.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -47,7 +49,7 @@ use crate::commands::check::{self, Project};
 use crate::commands::emit::{self, Emit, Input, Params};
 use crate::commands::process::Waker;
 use crate::error::DecreeError;
-use crate::layout::{DECREE_DIR, INBOX_DIR, SOCKET_FILE};
+use crate::layout::{CACHE_DIR, DECREE_DIR, INBOX_DIR, SOCKET_FILE};
 use crate::message::MessageError;
 use crate::stream::{self, Feed, Next, Start, Subscription};
 
@@ -96,45 +98,68 @@ pub(crate) fn wake(project_root: &Path) {
     let _ = stream.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"wake\"}\n");
 }
 
-/// What became of the daemon's try to listen.
+/// What became of the daemon's try to listen. Held for the daemon's life: dropping it stops
+/// the server, removes the socket, then frees the owner's lock, in that order.
 pub(crate) struct Listening {
     /// The server, while it listens; dropping it stops it and removes the socket.
     pub(crate) server: Option<Server>,
     /// What to print after `decree daemon: `: where it listens, or why it does not.
     pub(crate) line: String,
+    /// The owner's lock (`cache/daemon.lock`) when this daemon owns the socket but could
+    /// not listen on it (a path too long, a bind that failed): still held, so no other
+    /// daemon takes the socket from under it. A listening owner's lock is in its `Server`.
+    _owner: Option<File>,
 }
 
 /// Listen on `.decree/daemon.sock` for the daemon whose pipeline `waker` wakes, starting
-/// from `project`, unless another daemon answers on it, the path is too long for a socket,
-/// or binding fails. A stale socket (a connect refused: its daemon crashed) is replaced.
+/// from `project`, if this daemon owns it: it takes the exclusive `flock` on
+/// `cache/daemon.lock` without waiting, and holds it until it exits. The owner deletes
+/// whatever file is at the path (a socket left by a crash: no other daemon holds the lock,
+/// so none serves it) and binds. One that cannot take the lock polls without a socket, as
+/// does an owner whose path is too long for a socket or whose bind fails.
 pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -> Listening {
     let shown = format!("{DECREE_DIR}/{SOCKET_FILE}");
     let path = path(project_root);
-    let not = |why: String| Listening {
+    let not = |line: String, owner: Option<File>| Listening {
         server: None,
-        line: why,
+        line,
+        _owner: owner,
+    };
+    let lock = match own(&project_root.join(DECREE_DIR).join(CACHE_DIR)) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return not(
+                format!("{shown} is served by another daemon; this one polls"),
+                None,
+            )
+        }
+        Err(e) => {
+            return not(
+                format!("cannot listen on {shown}: {e}; this one polls"),
+                None,
+            )
+        }
     };
     let len = path.as_os_str().len();
     if len >= sun_path_len() {
-        return not(format!(
-            "{shown} is not listened on: its path, {}, is {len} bytes, longer than a socket \
-             path may be here ({} with the final NUL); this one polls",
-            path.display(),
-            sun_path_len()
-        ));
+        return not(
+            format!(
+                "{shown} is not listened on: its path, {}, is {len} bytes, longer than a \
+                 socket path may be here ({} with the final NUL); this one polls",
+                path.display(),
+                sun_path_len()
+            ),
+            Some(lock),
+        );
     }
     let listener = match bind(&path) {
-        Ok(Bound::Listener(listener)) => listener,
-        Ok(Bound::Served) => {
-            return not(format!(
-                "{shown} is served by another daemon; this one polls"
-            ))
+        Ok(listener) => listener,
+        Err(e) => {
+            return not(
+                format!("cannot listen on {shown}: {e}; this one polls"),
+                Some(lock),
+            )
         }
-        Err(e) => return not(format!("cannot listen on {shown}: {e}; this one polls")),
-    };
-    let inode = match std::fs::metadata(&path) {
-        Ok(meta) => (meta.dev(), meta.ino()),
-        Err(e) => return not(format!("cannot listen on {shown}: {e}; this one polls")),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(State::new(project_root, project, waker, Arc::clone(&stop)));
@@ -151,23 +176,64 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
     Listening {
         server: Some(Server {
             path,
-            inode,
             stop,
             state,
             threads: vec![thread, monitor],
+            _lock: lock,
         }),
         line: format!("listening on {shown}"),
+        _owner: None,
     }
 }
 
-/// The running server. Dropped, it stops accepting and removes the socket file, if the file
-/// is still the one it bound.
+/// The lock file that decides the socket's owner, in `cache/` beside decree's other
+/// cross-process locks (the concurrency slots), which every project's `.gitignore` ignores.
+/// `inbox/` holds messages only.
+const OWNER_LOCK: &str = "daemon.lock";
+
+/// Take the exclusive `flock` on `cache/daemon.lock` without waiting: `Some` (the open
+/// file, which holds it until dropped or the process ends) when this daemon now owns the
+/// socket, `None` when another holds it.
+fn own(cache: &Path) -> io::Result<Option<File>> {
+    let path = cache.join(OWNER_LOCK);
+    // A project need not have a `cache/` yet.
+    std::fs::create_dir_all(cache)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", cache.display())))?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    loop {
+        // SAFETY: flock on a descriptor this function owns; it reads no memory.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(None),
+            Some(libc::EINTR) => continue,
+            _ => {
+                return Err(io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", path.display()),
+                ))
+            }
+        }
+    }
+}
+
+/// The running server. Dropped, it stops accepting and removes the socket file while it
+/// still holds the owner's lock, so the file it removes is its own; then the lock is freed.
 pub(crate) struct Server {
     path: PathBuf,
-    inode: (u64, u64),
     stop: Arc<AtomicBool>,
     state: Arc<State>,
     threads: Vec<JoinHandle<()>>,
+    /// Dropped after `drop` below has removed the socket: fields drop after the body.
+    _lock: File,
 }
 
 impl Drop for Server {
@@ -178,11 +244,7 @@ impl Drop for Server {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
-        let ours = std::fs::symlink_metadata(&self.path)
-            .is_ok_and(|meta| (meta.dev(), meta.ino()) == self.inode);
-        if ours {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -193,44 +255,23 @@ fn sun_path_len() -> usize {
     addr.sun_path.len()
 }
 
-enum Bound {
-    Listener(UnixListener),
-    /// Another daemon answers on the path.
-    Served,
-}
-
-/// Bind `path`, unless a daemon answers on it. The socket is bound under a temp name, given
-/// its mode (`restrict`), then hard-linked to `path`, which fails if `path` exists: so the
-/// socket is never reachable with a wider mode, and two daemons starting at once never both
-/// own it. A stale socket, whose connect is refused, is deleted first.
-fn bind(path: &Path) -> io::Result<Bound> {
+/// Bind `path`, which the caller owns (it holds the owner's lock): whatever file is there
+/// is deleted first, since no other daemon can be serving it. The socket is bound under a
+/// temp name, given its mode (`restrict`), then hard-linked to `path`, so it is never
+/// reachable with a wider mode.
+fn bind(path: &Path) -> io::Result<UnixListener> {
     let dir = path.parent().unwrap_or(Path::new("."));
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     // No longer than `daemon.sock`, so it fits wherever the path does.
     let tmp = dir.join(format!(".s{}", std::process::id()));
-    // Two tries: the second follows deleting a stale socket, or losing a race to bind.
-    for _ in 0..2 {
-        match UnixStream::connect(path) {
-            Ok(_) => return Ok(Bound::Served),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                match std::fs::remove_file(path) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
-            }
-            Err(e) => return Err(e),
-        }
-        let _ = std::fs::remove_file(&tmp);
-        let listener = UnixListener::bind(&tmp)?;
-        let linked = restrict(&tmp, dir).and_then(|()| std::fs::hard_link(&tmp, path));
-        let _ = std::fs::remove_file(&tmp);
-        match linked {
-            Ok(()) => return Ok(Bound::Listener(listener)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(Bound::Served)
+    let _ = std::fs::remove_file(&tmp);
+    let listener = UnixListener::bind(&tmp)?;
+    let linked = restrict(&tmp, dir).and_then(|()| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    linked.map(|()| listener)
 }
 
 /// Give the socket at `socket` the access `inbox/` (under `decree_dir`) gives writers: its
@@ -1021,6 +1062,36 @@ fn deliver(writer: &Writer, line: &[u8], alive: impl Fn() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_holder_of_the_owner_lock_at_a_time_and_dropping_it_frees_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // `cache/` need not exist yet.
+        let cache = tmp.path().join(CACHE_DIR);
+        let first = own(&cache).unwrap().expect("the first takes the lock");
+        assert!(cache.join(OWNER_LOCK).exists());
+        // A second open file description is refused while the first holds it, as a second
+        // process is.
+        assert!(own(&cache).unwrap().is_none());
+        drop(first);
+        assert!(own(&cache).unwrap().is_some());
+    }
+
+    #[test]
+    fn the_owner_replaces_whatever_file_is_at_the_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join(INBOX_DIR)).unwrap();
+        let path = tmp.path().join(SOCKET_FILE);
+        // A stale socket, as a crash leaves it, and then a plain file.
+        drop(UnixListener::bind(&path).unwrap());
+        let listener = bind(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(listener);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "not a socket").unwrap();
+        let _listener = bind(&path).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+    }
 
     #[test]
     fn the_socket_lets_connect_exactly_who_may_write_inbox() {
