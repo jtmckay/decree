@@ -21,6 +21,7 @@ pub(crate) mod plugin;
 pub(crate) mod reply;
 pub(crate) mod runtime;
 pub(crate) mod slots;
+pub(crate) mod socket;
 pub(crate) mod trace;
 
 use clap::Parser;
@@ -64,13 +65,23 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
             machine,
             params,
             format,
-        } => commands::emit::run(&root()?, machine.as_deref(), &params, format),
+        } => {
+            let root = root()?;
+            waking(
+                &root,
+                commands::emit::run(&root, machine.as_deref(), &params, format),
+            )
+        }
         Command::Reply {
             target,
             event,
             note,
             format,
-        } => commands::reply::run(&root()?, &target, &event, note.as_deref(), format),
+        } => {
+            let root = root()?;
+            let result = commands::reply::run(&root, &target, &event, note.as_deref(), format);
+            waking(&root, result)
+        }
         Command::Daemon {
             once,
             interval,
@@ -107,15 +118,30 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
             }
         }
         Command::Retry { id, state, format } => {
-            commands::retry::run(&root()?, &id, state.as_deref(), format)
+            let root = root()?;
+            waking(
+                &root,
+                commands::retry::run(&root, &id, state.as_deref(), format),
+            )
         }
         Command::Cancel { id, note, format } => {
-            commands::cancel::run(&root()?, &id, note.as_deref(), format)
+            let root = root()?;
+            waking(
+                &root,
+                commands::cancel::run(&root, &id, note.as_deref(), format),
+            )
         }
         Command::Pause { note, format } => {
-            commands::pause::pause(&root()?, note.as_deref(), format)
+            let root = root()?;
+            waking(
+                &root,
+                commands::pause::pause(&root, note.as_deref(), format),
+            )
         }
-        Command::Resume { format } => commands::pause::resume(&root()?, format),
+        Command::Resume { format } => {
+            let root = root()?;
+            waking(&root, commands::pause::resume(&root, format))
+        }
         Command::Tail { id } => commands::tail::run(&root()?, id.as_deref()),
         Command::Status {
             id,
@@ -128,4 +154,13 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
             commands::status::run_from(&cwd, root, id.as_deref(), cron, all, format)
         }
     }
+}
+
+/// `result`, after a command that wrote succeeded: wake a daemon listening on the project's
+/// socket, so it looks now, not at its next poll (`socket::wake`).
+fn waking(root: &std::path::Path, result: Result<(), DecreeError>) -> Result<(), DecreeError> {
+    if result.is_ok() {
+        socket::wake(root);
+    }
+    result
 }

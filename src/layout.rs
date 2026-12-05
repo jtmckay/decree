@@ -25,6 +25,8 @@ pub const SYSTEM_GRAPH_FILE: &str = "system.md";
 pub const INBOX_DIR: &str = "inbox";
 pub const RUNS_DIR: &str = "runs";
 pub const GITIGNORE_FILE: &str = ".gitignore";
+/// `.decree/daemon.sock`: the socket a running daemon listens on (docs/reference/socket.md).
+pub const SOCKET_FILE: &str = "daemon.sock";
 
 /// `.decree/cache/`: what decree and scripts keep that git ignores, such as the record of
 /// each plugin install (docs/reference/plugins.md).

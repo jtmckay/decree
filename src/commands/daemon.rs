@@ -2,7 +2,8 @@
 //! installed, validate, mark crashed
 //! runs `interrupted`, fire the `@reboot` cron files, then loop: read the machines and `.env`
 //! files again, deliver replies and timeouts, continue `pending` runs, cron tick, drain the
-//! inbox, sleep. Every step is the pipeline's (`commands::process::Pipeline`), which `daemon
+//! inbox, sleep until the interval passes, a run stops or the socket wakes it
+//! (`crate::socket`). Every step is the pipeline's (`commands::process::Pipeline`), which `daemon
 //! --once` runs too. A failed or interrupted run does not stop it. On SIGINT or SIGTERM it
 //! interrupts the current run and exits 0.
 
@@ -16,6 +17,7 @@ use crate::filter::{MachineFilter, Select};
 use crate::layout;
 use crate::machine::LoadedMachine;
 use crate::runtime;
+use crate::socket;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +46,11 @@ pub fn run(
         select,
     )?;
     pipeline.plugin_notes = plugin_notes;
+    // The socket lives as long as `listening`: dropping it at the end removes it.
+    let listening = socket::listen(project_root, pipeline.project(), pipeline.waker());
     println!("decree daemon: polling every {}s", interval.as_secs());
+    println!("decree daemon: {}", listening.line);
+    let _server = listening.server;
     reporting(&mut pipeline, &observer_ctx, quiet, |pipeline| {
         poll(project_root, pipeline, &shutdown, interval)
     })
@@ -96,8 +102,8 @@ fn poll(
         // The pipeline printed each failed run as it ended; the daemon keeps no list of them.
         pipeline.take_failed();
         pipeline.take_errored();
-        // Sleep, checking for a signal every 100 ms, until the interval passes or a run
-        // stops, which frees a slot. An interval past what `Instant` holds sleeps until a
+        // Sleep, checking for a signal every 100 ms, until the interval passes, a run stops,
+        // which frees a slot, or a `wake` arrives (docs/reference/socket.md). An interval past what `Instant` holds sleeps until a
         // signal or a run stops.
         let wake = Instant::now().checked_add(interval);
         while !shutdown.load(Ordering::Relaxed) {

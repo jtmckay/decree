@@ -42,7 +42,12 @@ pub enum DecreeError {
     /// A new message for a machine whose `queue` is full (`crate::admission`): nothing was
     /// queued, and the same message may be sent again later (exit 75, `EX_TEMPFAIL`).
     #[error("machine `{machine}`'s queue is full ({waiting} waiting); try again later")]
-    QueueFull { machine: String, waiting: usize },
+    QueueFull {
+        machine: String,
+        waiting: usize,
+        /// The machine's `queue`.
+        bound: usize,
+    },
 
     /// A command line that cannot run, as clap's own usage errors (exit 2).
     #[error("{0}")]

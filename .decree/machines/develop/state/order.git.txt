@@ -131,3 +131,4 @@ A15-needed-plugins-leave.md 916a4efc546157cfe4c10defc117abcca269bb991a3df595de85
 A16-docs-sweep-for-0.6.0.md 8cb2157f7e7e34bc19ed288f3b3cbcbca5acd9a5ff4ef9d19a179e66c3df6fbd
 B01-open-runs-index.md f6d93910cb5b38d1d028270bc30a0a5486c32b2886f5a5a3bf8980041a513af2
 B02-machine-queue-bound.md 8fc9c967c0fc25e06f311f8346e4d8120e9249cf5ea230105a1f7bd0c738841e
+B03-daemon-socket.md 7560c73590b498ce7c08cfda63714e8fd32ad7bd3703a06979534e280ebec30f

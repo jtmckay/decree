@@ -1,0 +1,178 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "decree daemon socket",
+    "version": "1",
+    "description": "The methods a running `decree daemon` serves on `.decree/daemon.sock`: JSON-RPC 2.0, one JSON object per line (UTF-8, `\\n`-terminated), requests, notifications, responses and batches as the spec defines. A result with an `id` is sent only once the message is on disk, file and directory fsynced: it survives a crash. See docs/reference/socket.md."
+  },
+  "servers": [
+    {
+      "name": "daemon",
+      "url": "unix:.decree/daemon.sock",
+      "description": "A Unix domain socket in the project folder, owned by one daemon; connecting is the power to write `.decree/inbox/`, and no more."
+    }
+  ],
+  "methods": [
+    {
+      "name": "emit",
+      "summary": "Queue a new message, as `decree emit` does.",
+      "description": "Either `message`, the whole text `decree emit` would read on stdin (frontmatter naming a `machine`, then the body), or `machine` with optional `params` (typed as the machine's `data`) and `body`. The same checks as `decree emit` with no emitting run: the target machine, its typed params, its `queue` bound, `max_depth`.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "message",
+          "description": "A whole message, or a body, as `decree emit` reads stdin. Not with `machine`, `params` or `body`.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "machine",
+          "description": "The target machine, as `--machine`.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "params",
+          "description": "The message's `params`, each of the type the machine's `data` gives it.",
+          "schema": { "type": "object" }
+        },
+        {
+          "name": "body",
+          "description": "The message's body, byte for byte.",
+          "schema": { "type": "string" }
+        },
+        { "$ref": "#/components/contentDescriptors/traceparent" },
+        { "$ref": "#/components/contentDescriptors/tracestate" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/queued" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/QueueFull" },
+        { "$ref": "#/components/errors/InternalError" }
+      ],
+      "examples": [
+        {
+          "name": "a machine and a body",
+          "params": [
+            { "name": "machine", "value": "develop" },
+            { "name": "body", "value": "Add a --verbose flag.\n" }
+          ],
+          "result": { "name": "queued", "value": { "id": "20261205T060511.812166Z-611573" } }
+        }
+      ]
+    },
+    {
+      "name": "reply",
+      "summary": "Queue a reply to a waiting run, as `decree reply` does.",
+      "description": "The same checks as `decree reply`, including its refusal of a second reply to one wait id.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "to",
+          "description": "A wait id or a run id.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "event",
+          "description": "One of the options the wait offers.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "note",
+          "description": "The reply's body, as `-m`.",
+          "schema": { "type": "string" }
+        },
+        { "$ref": "#/components/contentDescriptors/traceparent" },
+        { "$ref": "#/components/contentDescriptors/tracestate" }
+      ],
+      "result": { "$ref": "#/components/contentDescriptors/queued" },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    },
+    {
+      "name": "retry",
+      "summary": "Make an interrupted or finished run pending again, as `decree retry` does.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "id",
+          "description": "The run id.",
+          "required": true,
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "state",
+          "description": "The atomic state it continues in, as `--state`.",
+          "schema": { "type": "string" }
+        }
+      ],
+      "result": {
+        "name": "retried",
+        "schema": { "type": "object", "additionalProperties": false }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
+    },
+    {
+      "name": "wake",
+      "summary": "Look at inbox/, attention/ and open/ now.",
+      "description": "Sent as a notification (no `id`), as `decree emit`, `reply`, `retry`, `cancel`, `pause` and `resume` send it after they write. Sent as a request, it is answered `{}`.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "woken",
+        "schema": { "type": "object", "additionalProperties": false }
+      }
+    }
+  ],
+  "components": {
+    "contentDescriptors": {
+      "queued": {
+        "name": "queued",
+        "description": "The new message's id, sent once it is on disk.",
+        "schema": {
+          "type": "object",
+          "required": ["id"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[0-9]{8}T[0-9]{6}\\.[0-9]{6}Z-[0-9a-f]{6}$"
+            }
+          }
+        }
+      },
+      "traceparent": {
+        "name": "traceparent",
+        "description": "A W3C Trace Context `traceparent`: the new message's run joins this trace. An invalid one is left out.",
+        "schema": { "type": "string" }
+      },
+      "tracestate": {
+        "name": "tracestate",
+        "description": "A W3C Trace Context `tracestate`, kept only beside a valid `traceparent`.",
+        "schema": { "type": "string" }
+      }
+    },
+    "errors": {
+      "InvalidParams": {
+        "code": -32602,
+        "message": "Invalid params",
+        "data": "What was refused, as the command would say it: an unknown machine, a param of the wrong type, a stale wait id. Do not send the same request again."
+      },
+      "QueueFull": {
+        "code": -32001,
+        "message": "Queue full",
+        "data": { "machine": "<m>", "queue": "<the machine's queue bound>" }
+      },
+      "InternalError": {
+        "code": -32603,
+        "message": "Internal error",
+        "data": "The I/O failure. Nothing was queued; the request may be sent again."
+      }
+    }
+  }
+}

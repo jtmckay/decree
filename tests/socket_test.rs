@@ -1,0 +1,715 @@
+//! The daemon's socket, `.decree/daemon.sock` (docs/reference/socket.md): JSON-RPC 2.0, one
+//! object per line. A message queued over it, or by `decree emit` (which sends `wake`), starts
+//! its run at once, not at the next poll; `reply` continues a waiting run; refusals carry the
+//! spec's codes and decree's `-32001`; one daemon owns the socket and a stale one is replaced.
+//! Every result is validated against `schema/v1/openrpc.json`. Each daemon polls every hour,
+//! so a run that starts within a second was woken.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+mod common;
+use common::write_script;
+
+/// Asks a person, then finishes; a typed `n`, and at most `QUEUE` of its messages wait.
+const GATE: &str = "\
+name: gate
+description: Waits for a person.
+queue: QUEUE
+data:
+  n: { type: int, default: 0 }
+initial: approval
+states:
+  approval:
+    invoke:
+      reply:
+        question: Go on?
+        notify: ask
+    transitions:
+      approve: { target: done, description: Go on. }
+      stop: { target: done, description: Stop. }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// How long a woken run may take to start: well before the hour-long poll.
+const WOKEN: Duration = Duration::from_secs(1);
+
+struct Project {
+    tmp: TempDir,
+}
+
+impl Project {
+    fn new(queue: u32) -> Project {
+        let tmp = TempDir::new().unwrap();
+        let decree = tmp.path().join(".decree");
+        for dir in ["inbox", "runs"] {
+            fs::create_dir_all(decree.join(dir)).unwrap();
+        }
+        common::write_file(
+            &decree.join("machines/gate/machine.yml"),
+            GATE.replace("QUEUE", &queue.to_string()),
+        );
+        write_script(
+            &decree.join("machines/gate/scripts/ask"),
+            "#!/usr/bin/env bash\n",
+        );
+        Project { tmp }
+    }
+
+    fn decree(&self) -> PathBuf {
+        self.tmp.path().join(".decree")
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.decree().join("daemon.sock")
+    }
+
+    fn cmd(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = common::std_decree_at(self.tmp.path());
+        cmd.env("NO_COLOR", "1").args(args);
+        for var in [
+            "DECREE_MESSAGE_ID",
+            "DECREE_MACHINE",
+            "DECREE_STATE",
+            "TRACEPARENT",
+            "TRACESTATE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd
+    }
+
+    fn inbox(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.decree().join("inbox"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".md") && !n.starts_with('.'))
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn events(&self, id: &str) -> Vec<Value> {
+        fs::read_to_string(self.decree().join("runs").join(id).join("events.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    }
+
+    /// Start `decree daemon` with `args`; returns once it printed its first two lines.
+    fn daemon(&self, args: &[&str]) -> Daemon {
+        let mut child = self
+            .cmd(&[&["daemon"], args].concat())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, lines) = mpsc::channel();
+        let stdout = child.stdout.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut daemon = Daemon {
+            child,
+            lines,
+            head: Vec::new(),
+        };
+        for _ in 0..2 {
+            let line = daemon
+                .lines
+                .recv_timeout(Duration::from_secs(20))
+                .expect("the daemon printed its start lines");
+            daemon.head.push(line);
+        }
+        daemon
+    }
+}
+
+struct Daemon {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    /// The first two lines it printed.
+    head: Vec<String>,
+}
+
+impl Daemon {
+    /// SIGTERM it and wait for it to exit.
+    fn stop(&mut self) {
+        // SAFETY: sends SIGTERM to the daemon this test spawned.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while self.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline, "the daemon did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.stop();
+        }
+    }
+}
+
+/// A connection to the socket.
+struct Client {
+    writer: UnixStream,
+    reader: BufReader<UnixStream>,
+}
+
+impl Client {
+    fn connect(path: &Path) -> Client {
+        let stream = UnixStream::connect(path).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        Client {
+            writer: stream.try_clone().unwrap(),
+            reader: BufReader::new(stream),
+        }
+    }
+
+    /// Send `line` as it is, and read one line back.
+    fn raw(&mut self, line: &str) -> Value {
+        self.writer.write_all(line.as_bytes()).unwrap();
+        self.writer.write_all(b"\n").unwrap();
+        let mut back = String::new();
+        self.reader.read_line(&mut back).unwrap();
+        assert!(back.ends_with('\n'), "one line per response: {back:?}");
+        serde_json::from_str(&back).unwrap()
+    }
+
+    /// Call `method` with `params` as request `id` 1; the response.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let response = self.raw(
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }).to_string(),
+        );
+        assert_eq!(response["jsonrpc"], "2.0", "{response}");
+        assert_eq!(response["id"], 1, "{response}");
+        response
+    }
+
+    /// `call`, which must succeed; its result, validated against the OpenRPC document.
+    fn ok(&mut self, method: &str, params: Value) -> Value {
+        let response = self.call(method, params);
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("{method}: {response}"))
+            .clone();
+        assert_valid_result(method, &result);
+        result
+    }
+
+    /// `call`, which must fail with `code`; its error.
+    fn refused(&mut self, method: &str, params: Value, code: i64) -> Value {
+        let response = self.call(method, params);
+        assert_eq!(response["error"]["code"], code, "{method}: {response}");
+        assert!(response.get("result").is_none(), "{response}");
+        assert_documented_error(method, code);
+        response["error"].clone()
+    }
+}
+
+fn openrpc() -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/v1/openrpc.json");
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// `value`, or what its `$ref` (a `#/...` pointer into the OpenRPC document) points at.
+fn resolve<'a>(doc: &'a Value, value: &'a Value) -> &'a Value {
+    match value.get("$ref").and_then(Value::as_str) {
+        Some(pointer) => doc.pointer(pointer.trim_start_matches('#')).unwrap(),
+        None => value,
+    }
+}
+
+fn method<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    doc["methods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["name"] == name)
+        .unwrap_or_else(|| panic!("openrpc.json has no method `{name}`"))
+}
+
+/// `result` is valid against method `name`'s result schema in `schema/v1/openrpc.json`.
+fn assert_valid_result(name: &str, result: &Value) {
+    let doc = openrpc();
+    let descriptor = resolve(&doc, &method(&doc, name)["result"]);
+    let validator = jsonschema::options()
+        .with_draft(jsonschema::Draft::Draft202012)
+        .build(&descriptor["schema"])
+        .unwrap();
+    let errors: Vec<String> = validator
+        .iter_errors(result)
+        .map(|e| e.to_string())
+        .collect();
+    assert!(errors.is_empty(), "{name}: {result}: {errors:?}");
+}
+
+/// Method `name` documents error `code` (the spec's own codes need not be listed).
+fn assert_documented_error(name: &str, code: i64) {
+    if [-32700, -32600, -32601].contains(&code) {
+        return;
+    }
+    let doc = openrpc();
+    let codes: Vec<i64> = method(&doc, name)["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| resolve(&doc, e)["code"].as_i64().unwrap())
+        .collect();
+    assert!(codes.contains(&code), "{name} does not list {code}");
+}
+
+/// Wait up to `limit` for `done`; whether it came.
+fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The wait id run `id` waits on, once its last event is `waiting`.
+fn wait_id(p: &Project, id: &str) -> String {
+    let mut wait = None;
+    assert!(
+        within(Duration::from_secs(20), || {
+            wait = p
+                .events(id)
+                .last()
+                .filter(|e| e["type"] == "waiting")
+                .and_then(|e| e["wait_id"].as_str().map(String::from));
+            wait.is_some()
+        }),
+        "run {id} never waited: {:?}",
+        p.events(id)
+    );
+    wait.unwrap()
+}
+
+/// AC: `decree daemon --interval 1h` with nothing to do; `emit` over the socket answers the
+/// new id, the file is in `inbox/` or claimed, and its run starts within a second.
+#[test]
+fn emit_over_the_socket_queues_durably_and_starts_the_run_at_once() {
+    let p = Project::new(5);
+    let daemon = p.daemon(&["--interval", "1h"]);
+    assert_eq!(
+        daemon.head,
+        [
+            "decree daemon: polling every 3600s",
+            "decree daemon: listening on .decree/daemon.sock"
+        ]
+    );
+    let mut client = Client::connect(&p.socket());
+    let result = client.ok(
+        "emit",
+        json!({ "machine": "gate", "params": { "n": 3 }, "body": "Hello.\n" }),
+    );
+    let id = result["id"].as_str().unwrap().to_string();
+    let run = p.decree().join("runs").join(&id);
+    assert!(
+        p.decree().join("inbox").join(format!("{id}.md")).exists() || run.exists(),
+        "the message is on disk when the id is sent"
+    );
+    assert!(
+        within(WOKEN, || run.join("events.jsonl").exists()),
+        "run {id} did not start within a second"
+    );
+    let message = fs::read_to_string(run.join("message.md")).unwrap();
+    assert!(message.contains("machine: gate"), "{message}");
+    assert!(message.contains("n: 3"), "{message}");
+    assert!(message.contains("trigger: emit"), "{message}");
+    assert!(message.ends_with("---\nHello.\n"), "{message}");
+
+    // The whole-message form, as `decree emit` reads stdin.
+    let result = client.ok(
+        "emit",
+        json!({ "message": "---\nmachine: gate\n---\nWhole.\n" }),
+    );
+    let id = result["id"].as_str().unwrap().to_string();
+    let run = p.decree().join("runs").join(&id);
+    assert!(within(WOKEN, || run.join("events.jsonl").exists()));
+}
+
+/// AC: `decree emit` from a shell wakes the daemon (its `wake` notification), so the run
+/// starts within a second; with the socket gone, the emit still succeeds and the run starts
+/// at the next poll.
+#[test]
+fn decree_emit_wakes_the_daemon_and_without_a_socket_the_poll_finds_it() {
+    let p = Project::new(5);
+    let daemon = p.daemon(&["--interval", "1h"]);
+    let out = p
+        .cmd(&["emit", "--machine", "gate"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let run = p.decree().join("runs").join(&id);
+    assert!(
+        within(WOKEN, || run.join("events.jsonl").exists()),
+        "run {id} did not start within a second"
+    );
+    drop(daemon);
+    assert!(!p.socket().exists(), "the daemon removes its socket");
+
+    // A daemon whose socket is gone: the emit's wake fails silently, and the poll finds it.
+    let _daemon = p.daemon(&["--interval", "1s"]);
+    fs::remove_file(p.socket()).unwrap();
+    let out = p
+        .cmd(&["emit", "--machine", "gate"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let run = p.decree().join("runs").join(&id);
+    assert!(within(Duration::from_secs(10), || run
+        .join("events.jsonl")
+        .exists()));
+}
+
+/// AC: a waiting run continues within a second of a `reply` over the socket; a second reply
+/// to the same wait id is `-32602`.
+#[test]
+fn reply_over_the_socket_continues_the_run_and_a_second_is_refused() {
+    let p = Project::new(5);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let id = client.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = wait_id(&p, &id);
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let result = client.ok(
+        "reply",
+        json!({ "to": wait, "event": "approve", "note": "Fine.", "traceparent": traceparent }),
+    );
+    assert!(result["id"].is_string(), "{result}");
+    assert!(
+        within(WOKEN, || p
+            .events(&id)
+            .iter()
+            .any(|e| e["type"] == "received" && e["event"] == "approve")),
+        "run {id} did not continue within a second: {:?}",
+        p.events(&id)
+    );
+    // Delivered: the wait is over.
+    let error = client.refused("reply", json!({ "to": wait, "event": "approve" }), -32602);
+    assert!(
+        error["data"].as_str().unwrap().contains("is not waiting"),
+        "{error}"
+    );
+
+    // Two replies to one wait before either is delivered (the queue held meanwhile): the
+    // second is refused as `decree reply` refuses it, and only the first is queued.
+    let id = client.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = wait_id(&p, &id);
+    let out = p.cmd(&["pause"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    client.ok("reply", json!({ "to": wait, "event": "approve" }));
+    let error = client.refused("reply", json!({ "to": wait, "event": "stop" }), -32602);
+    assert!(
+        error["data"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("wait {wait} already has a reply queued")),
+        "{error}"
+    );
+    assert_eq!(p.inbox().len(), 1);
+    // `decree resume` wakes the daemon, which delivers the first.
+    let out = p.cmd(&["resume"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        within(WOKEN, || p
+            .events(&id)
+            .iter()
+            .any(|e| e["type"] == "received" && e["event"] == "approve")),
+        "{:?}",
+        p.events(&id)
+    );
+}
+
+/// `retry` over the socket makes a finished run `pending` and the daemon continues it at
+/// once; its result `{}` validates against `openrpc.json`. A second retry of the run while
+/// it waits again is `-32602`, as `decree retry` refuses it.
+#[test]
+fn retry_over_the_socket_continues_a_finished_run_at_once() {
+    let p = Project::new(5);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let id = client.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wait = wait_id(&p, &id);
+    client.ok("reply", json!({ "to": wait, "event": "stop" }));
+    assert!(
+        within(Duration::from_secs(20), || p
+            .events(&id)
+            .iter()
+            .any(|e| e["type"] == "run_finished")),
+        "run {id} never finished: {:?}",
+        p.events(&id)
+    );
+    let waits_before = p
+        .events(&id)
+        .iter()
+        .filter(|e| e["type"] == "waiting")
+        .count();
+
+    let result = client.ok("retry", json!({ "id": id, "state": "approval" }));
+    assert_eq!(result, json!({}));
+    assert!(
+        within(WOKEN, || {
+            let events = p.events(&id);
+            events.iter().any(|e| e["source"] == "retry")
+                && events.iter().filter(|e| e["type"] == "waiting").count() > waits_before
+        }),
+        "run {id} did not continue within a second: {:?}",
+        p.events(&id)
+    );
+    let error = client.refused("retry", json!({ "id": id }), -32602);
+    assert!(
+        error["data"].as_str().unwrap().contains("is waiting"),
+        "{error}"
+    );
+}
+
+/// AC: an unknown machine and a param of the wrong type are `-32602`, a full queue `-32001`
+/// with its machine and bound; nothing is queued for any.
+#[test]
+fn refused_emits_get_their_codes_and_queue_nothing() {
+    let p = Project::new(1);
+    // Held, so the daemon claims nothing and the placed message fills the queue.
+    let out = p.cmd(&["pause"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    common::write_file(
+        &p.decree().join("inbox/placed.md"),
+        "---\nmachine: gate\n---\nPlaced.\n",
+    );
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let before = p.inbox();
+
+    let error = client.refused("emit", json!({ "machine": "nope" }), -32602);
+    assert!(
+        error["data"]
+            .as_str()
+            .unwrap()
+            .contains("unknown machine `nope`"),
+        "{error}"
+    );
+    let error = client.refused(
+        "emit",
+        json!({ "machine": "gate", "params": { "n": "three" } }),
+        -32602,
+    );
+    assert!(error["data"].as_str().unwrap().contains('n'), "{error}");
+    let error = client.refused("emit", json!({ "machine": "gate" }), -32001);
+    assert_eq!(error["data"], json!({ "machine": "gate", "queue": 1 }));
+    assert_eq!(p.inbox(), before, "nothing was queued");
+}
+
+/// AC: malformed JSON, a request without `jsonrpc: "2.0"` and an unknown method get
+/// `-32700`, `-32600` and `-32601`, and the connection stays usable. Batches and
+/// notifications are as the spec says.
+#[test]
+fn protocol_errors_get_the_spec_codes_and_the_connection_stays_usable() {
+    let p = Project::new(5);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut client = Client::connect(&p.socket());
+    let parse = client.raw("{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": ");
+    assert_eq!(parse["error"]["code"], -32700, "{parse}");
+    assert_eq!(parse["id"], Value::Null);
+    let invalid = client.raw(r#"{"id": 7, "method": "wake"}"#);
+    assert_eq!(invalid["error"]["code"], -32600, "{invalid}");
+    assert_eq!(invalid["id"], 7);
+    client.refused("launch", json!({}), -32601);
+    // Still usable: a request is answered.
+    assert_eq!(client.ok("wake", json!({})), json!({}));
+
+    // A batch: a notification is not answered, the others are, in a batch.
+    let batch = client.raw(
+        &json!([
+            { "jsonrpc": "2.0", "method": "wake" },
+            { "jsonrpc": "2.0", "id": "a", "method": "emit", "params": { "machine": "nope" } },
+            { "jsonrpc": "2.0", "id": "b", "method": "wake" },
+            1
+        ])
+        .to_string(),
+    );
+    let batch = batch.as_array().unwrap();
+    assert_eq!(batch.len(), 3, "{batch:?}");
+    assert_eq!(batch[0]["id"], "a");
+    assert_eq!(batch[0]["error"]["code"], -32602);
+    assert_eq!(batch[1]["id"], "b");
+    assert_eq!(batch[1]["result"], json!({}));
+    assert_eq!(batch[2]["error"]["code"], -32600);
+    let empty = client.raw("[]");
+    assert_eq!(empty["error"]["code"], -32600, "{empty}");
+    // By-position params are not taken.
+    client.refused("retry", json!(["x"]), -32602);
+    // A retry of no such run.
+    client.refused("retry", json!({ "id": "nope" }), -32602);
+}
+
+/// AC: a second daemon in the project prints that the socket is served by another and
+/// polls; a daemon started after a crash left a stale socket file binds it.
+#[test]
+fn one_daemon_owns_the_socket_and_a_stale_one_is_replaced() {
+    let p = Project::new(5);
+    let first = p.daemon(&["--interval", "1h"]);
+    assert_eq!(
+        first.head[1],
+        "decree daemon: listening on .decree/daemon.sock"
+    );
+    let mut second = p.daemon(&["--interval", "1h"]);
+    assert_eq!(
+        second.head[1],
+        "decree daemon: .decree/daemon.sock is served by another daemon; this one polls"
+    );
+    // The second leaves the first's socket alone when it exits.
+    second.stop();
+    assert!(p.socket().exists());
+    drop(first);
+    assert!(!p.socket().exists());
+
+    // A crash leaves the file, which refuses connections: the next daemon replaces it.
+    drop(std::os::unix::net::UnixListener::bind(p.socket()).unwrap());
+    assert!(p.socket().exists());
+    let third = p.daemon(&["--interval", "1h"]);
+    assert_eq!(
+        third.head[1],
+        "decree daemon: listening on .decree/daemon.sock"
+    );
+    let mut client = Client::connect(&p.socket());
+    assert_eq!(client.ok("wake", json!({})), json!({}));
+}
+
+/// Connecting is the power to write `inbox/`: the socket is never open to others, and the
+/// group may connect only when it may write `inbox/`.
+#[test]
+fn the_socket_is_open_to_those_who_may_write_inbox() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new(5);
+    let inbox = p.decree().join("inbox");
+    for (dir, socket) in [(0o755, 0o600), (0o775, 0o660)] {
+        fs::set_permissions(&inbox, fs::Permissions::from_mode(dir)).unwrap();
+        let _daemon = p.daemon(&["--interval", "1h"]);
+        let mode = fs::metadata(p.socket()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, socket, "inbox/ {dir:o}");
+    }
+}
+
+/// `daemon --once` listens while it works too, and removes the socket when it ends; one
+/// started beside a daemon says the socket is served by another.
+#[test]
+fn daemon_once_listens_and_steps_aside_for_a_daemon() {
+    let p = Project::new(5);
+    let out = p.cmd(&["daemon", "--once"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!p.socket().exists());
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let out = p.cmd(&["daemon", "--once"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains(".decree/daemon.sock is served by another daemon; this one polls"),
+        "{out:?}"
+    );
+    assert!(p.socket().exists(), "the daemon's socket stays");
+}
+
+/// `daemon --once` waiting on a timer (a wait with `attention: false` a day away) takes a
+/// `reply` sent over its socket at once: the run finishes and `--once` ends within a second.
+#[test]
+fn daemon_once_on_a_timer_takes_a_socket_reply_at_once() {
+    let p = Project::new(5);
+    common::write_file(
+        &p.decree().join("machines/gate/machine.yml"),
+        GATE.replace("QUEUE", "5").replace(
+            "        notify: ask\n",
+            "        notify: ask\n        timeout: 1d\n        attention: false\n",
+        ),
+    );
+    common::write_file(
+        &p.decree().join("inbox/placed.md"),
+        "---\nmachine: gate\n---\nPlaced.\n",
+    );
+    let mut once = p
+        .cmd(&["daemon", "--once"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let runs = p.decree().join("runs");
+    let mut id = String::new();
+    assert!(within(Duration::from_secs(20), || {
+        id = fs::read_dir(&runs)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().into_string().unwrap())
+            .next()
+            .unwrap_or_default();
+        !id.is_empty()
+    }));
+    let wait = wait_id(&p, &id);
+    let mut client = Client::connect(&p.socket());
+    client.ok("reply", json!({ "to": wait, "event": "approve" }));
+    let ended = within(WOKEN, || once.try_wait().unwrap().is_some());
+    if !ended {
+        let _ = once.kill();
+    }
+    assert!(ended, "daemon --once kept sleeping until the timer");
+    assert!(once.wait().unwrap().success());
+    assert_eq!(p.events(&id).last().unwrap()["type"], "run_finished");
+    assert!(!p.socket().exists());
+}
+
+/// A daemon with a machine filter queues and wakes for any message; one not its own stays
+/// in `inbox/` for the process that runs its machine.
+#[test]
+fn a_filtered_daemon_leaves_a_message_not_its_own_queued() {
+    let p = Project::new(5);
+    let _daemon = p.daemon(&["--interval", "1h", "--exclude-machine", "gate"]);
+    let mut client = Client::connect(&p.socket());
+    let id = client.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Woken, its pass has run well within this; the message is still queued.
+    assert_eq!(client.ok("wake", json!({})), json!({}));
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(p.inbox(), [format!("{id}.md")]);
+}

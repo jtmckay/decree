@@ -6,6 +6,7 @@ schema/
 attention/
 open/
 process.log
+daemon.sock
 cache/
 ai-use.md
 # Installed from plugins/; a machine's order/ and graph.md, and any *.git.* file (such as order.git.txt), are committed.

@@ -23,8 +23,7 @@ use crate::interpreter::recover::{mirror_state, RunStatus};
 use crate::layout::{DECREE_DIR, MESSAGE_FILE};
 use crate::message::{is_valid_id, RunLock};
 
-/// Run `decree retry`: make run `id` `pending` in `state`, by default the state it was in
-/// (for a finished run, the state it last left), and print where it continues.
+/// Run `decree retry`: make run `id` `pending` (`retry`) and print where it continues.
 pub fn run(
     project_root: &Path,
     id: &str,
@@ -32,7 +31,27 @@ pub fn run(
     format: Format,
 ) -> Result<(), DecreeError> {
     let project = Project::load(project_root)?;
-    let ctx = context(project_root, &project, Arc::new(AtomicBool::new(false)));
+    let target = retry(project_root, &project, id, state)?;
+    if format == Format::Json {
+        return print_json(&json!({ "id": id, "state": target }));
+    }
+    println!(
+        "run {id} continues in `{target}`: a running `decree daemon` continues it, or run \
+         `decree daemon --once`"
+    );
+    Ok(())
+}
+
+/// Make run `id` `pending` in `state`, by default the state it was in (for a finished run,
+/// the state it last left): the one function `decree retry` and the socket's `retry`
+/// share. Returns the state it continues in.
+pub(crate) fn retry(
+    project_root: &Path,
+    project: &Project,
+    id: &str,
+    state: Option<&str>,
+) -> Result<String, DecreeError> {
+    let ctx = context(project_root, project, Arc::new(AtomicBool::new(false)));
     let run_dir = ctx.runs_dir().join(id);
     if !is_valid_id(id) || !run_dir.is_dir() {
         return Err(DecreeError::MessageNotFound(id.to_string()));
@@ -105,14 +124,7 @@ pub fn run(
     crate::open::record(&ctx.project_root.join(DECREE_DIR), id)?;
     attention::release(&ctx, id)?;
     attention::record(&ctx, id)?;
-    if format == Format::Json {
-        return print_json(&json!({ "id": id, "state": target }));
-    }
-    println!(
-        "run {id} continues in `{target}`: a running `decree daemon` continues it, or run \
-         `decree daemon --once`"
-    );
-    Ok(())
+    Ok(target)
 }
 
 /// The `from` of the last `transition` event that has one.

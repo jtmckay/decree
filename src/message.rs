@@ -336,7 +336,49 @@ fn write_queued(inbox: &Path, id: &str, message: &mut Message) -> Result<(), Mes
         }
     }
     message.frontmatter = frontmatter;
-    message.write(&inbox.join(format!("{id}.md")))
+    write_durable(&inbox.join(format!("{id}.md")), &message.to_bytes())
+        .map_err(|(path, source)| MessageError::Io { path, source })
+}
+
+/// `write_replace`, durable against a crash or a power loss, as Maildir delivery is: the
+/// temp file is `fsync`ed before the rename, and the directory after it, so once this
+/// returns the file is on disk under its name (docs/reference/socket.md, Durability).
+pub fn write_durable(path: &Path, bytes: &[u8]) -> Result<(), (PathBuf, io::Error)> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let mut file = std::fs::File::create(&tmp).map_err(|e| (tmp.clone(), e))?;
+    file.write_all(bytes).map_err(|e| (tmp.clone(), e))?;
+    sync(&file, &tmp).map_err(|e| (tmp.clone(), e))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| (path.to_path_buf(), e))?;
+    let dir_file = std::fs::File::open(dir).map_err(|e| (dir.to_path_buf(), e))?;
+    sync(&dir_file, dir).map_err(|e| (dir.to_path_buf(), e))
+}
+
+/// `fsync` `file`, opened from `path`. Under test, each path synced is recorded on this
+/// thread (`synced`), the seam that shows a queued message is made durable.
+fn sync(file: &std::fs::File, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    #[cfg(not(test))]
+    let _ = path;
+    file.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The paths `sync` synced on this thread since the last call.
+#[cfg(test)]
+pub(crate) fn synced() -> Vec<PathBuf> {
+    SYNCED.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
 
 /// The frontmatter key that records the name a file had when it arrived in `inbox/`, set
@@ -1101,6 +1143,26 @@ mod tests {
         let mut sorted = ids.clone();
         sorted.sort();
         assert_eq!(sorted, ids);
+    }
+
+    /// The seam for durability: a queued message's temp file is synced, then, after the
+    /// rename, `inbox/` itself, in that order.
+    #[test]
+    fn queue_fsyncs_the_file_then_the_inbox_directory() {
+        let dir = TempDir::new().unwrap();
+        let decree = dir.path().join(".decree");
+        synced();
+        let id = queue(&decree, &mut Message::new("b")).unwrap();
+        let inbox = decree.join("inbox");
+        assert_eq!(
+            synced(),
+            [inbox.join(format!(".{id}.md.tmp")), inbox.clone()]
+        );
+        // A reply goes through the same writer.
+        let mut reply = Message::new("");
+        reply.set("to", "x");
+        let id = queue(&decree, &mut reply).unwrap();
+        assert_eq!(synced(), [inbox.join(format!(".{id}.md.tmp")), inbox]);
     }
 
     #[test]

@@ -820,6 +820,15 @@ pub(crate) fn max_depth(project: &Project) -> Result<u32, DecreeError> {
     }
 }
 
+/// Every machine file's text under `decree_dir`, by machine id: what `Project::sources`
+/// holds, read again to see whether a machine changed.
+pub(crate) fn read_sources(decree_dir: &Path) -> Result<BTreeMap<String, String>, DecreeError> {
+    machine::machine_paths(decree_dir)?
+        .into_iter()
+        .map(|(id, path)| Ok((id, std::fs::read_to_string(&path)?)))
+        .collect()
+}
+
 /// A project's machines, loaded and checked against V1–V22: where `check` and
 /// `process` start.
 pub(crate) struct Project {

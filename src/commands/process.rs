@@ -50,6 +50,12 @@ pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), Decr
     let observer_ctx = context(project_root, &project, Arc::clone(&shutdown));
     let mut pipeline = Pipeline::new(project_root, project, shutdown, "", select)?;
     pipeline.plugin_notes = plugin_notes;
+    // Listen while it works, so a client can queue and wake; only a reason not to is shown.
+    let listening = crate::socket::listen(project_root, pipeline.project(), pipeline.waker());
+    if listening.server.is_none() {
+        report::notice(format!("decree daemon: {}", listening.line));
+    }
+    let _server = listening.server;
     let result = reporting(&mut pipeline, &observer_ctx, quiet, |pipeline| {
         pipeline.recover()?;
         crate::commands::daemon::fire_cron_jobs(
@@ -167,8 +173,33 @@ pub(crate) struct Pipeline {
     /// file was there at the last pass. `None` until the first pass, which checks every run.
     held_runs: Option<BTreeSet<String>>,
     workers: Vec<std::thread::JoinHandle<()>>,
-    done_tx: Sender<Done>,
-    done_rx: Receiver<Done>,
+    /// One channel for both "a run stopped" and "wake" (`Waker`): what the daemon's sleep
+    /// and `--once`'s waits wait on.
+    signal_tx: Sender<Signal>,
+    signal_rx: Receiver<Signal>,
+    /// A `wake` arrived since a wait last returned on one.
+    woken: bool,
+}
+
+/// What the pipeline's waits wake for.
+enum Signal {
+    /// A run stopped.
+    Done(Done),
+    /// Something may have arrived: a socket request queued it, or a `wake` notification
+    /// said so (docs/reference/socket.md).
+    Wake,
+}
+
+/// Wakes the pipeline's wait from another thread: the socket's, when a request queued
+/// something or a `wake` notification arrived.
+#[derive(Clone)]
+pub(crate) struct Waker(Sender<Signal>);
+
+impl Waker {
+    /// Wake the pipeline. Nothing happens if it has ended.
+    pub(crate) fn wake(&self) {
+        let _ = self.0.send(Signal::Wake);
+    }
 }
 
 /// Print, once each, every plugin `decree install` would install, remove or archive, and
@@ -208,7 +239,7 @@ impl Pipeline {
         let mut ctx = context(project_root, &project, shutdown);
         ctx.env = check::load_env(&project)?;
         let filter = select.filter(&ctx.env.decree, |m| project.machine_ids.contains(m))?;
-        let (done_tx, done_rx) = mpsc::channel();
+        let (signal_tx, signal_rx) = mpsc::channel();
         Ok(Pipeline {
             ctx,
             project: Arc::new(project),
@@ -226,9 +257,20 @@ impl Pipeline {
             held_note: None,
             held_runs: None,
             workers: Vec::new(),
-            done_tx,
-            done_rx,
+            signal_tx,
+            signal_rx,
+            woken: false,
         })
+    }
+
+    /// What wakes this pipeline's waits from another thread.
+    pub(crate) fn waker(&self) -> Waker {
+        Waker(self.signal_tx.clone())
+    }
+
+    /// The project as last loaded.
+    pub(crate) fn project(&self) -> Arc<Project> {
+        Arc::clone(&self.project)
     }
 
     /// The machines this process runs.
@@ -359,17 +401,7 @@ impl Pipeline {
 
     /// Every machine file's text, by machine id.
     fn read_sources(&self) -> Result<BTreeMap<String, String>, String> {
-        let decree_dir = self.ctx.project_root.join(DECREE_DIR);
-        let paths = crate::machine::machine_paths(&decree_dir).map_err(|e| e.to_string())?;
-        paths
-            .into_iter()
-            .map(|(id, path)| {
-                Ok((
-                    id,
-                    std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
-                ))
-            })
-            .collect()
+        check::read_sources(&self.ctx.project_root.join(DECREE_DIR)).map_err(|e| e.to_string())
     }
 
     fn shutdown(&self) -> bool {
@@ -457,6 +489,7 @@ impl Pipeline {
                 let before = self.in_flight.len();
                 self.reap(Some(WAKE));
                 if self.in_flight.len() < before
+                    || std::mem::take(&mut self.woken)
                     || since.elapsed() >= RESCAN
                     || md_files(&inbox)? != listing
                 {
@@ -489,8 +522,11 @@ impl Pipeline {
                 let left = (at - chrono::Utc::now())
                     .to_std()
                     .unwrap_or_default()
-                    .min(std::time::Duration::from_millis(100));
-                std::thread::sleep(left);
+                    .min(WAKE);
+                // A `wake` (docs/reference/socket.md) ends the sleep at once.
+                if self.sleep(left)? {
+                    break;
+                }
             }
         }
     }
@@ -502,16 +538,12 @@ impl Pipeline {
         self.dispatch()
     }
 
-    /// Wait up to `wait` for a run to stop (the daemon's sleep between passes), collecting
-    /// each that did. Returns whether one did.
+    /// Wait up to `wait` for a run to stop or a `wake` (`Waker`): the daemon's sleep
+    /// between passes. Collects each run that stopped. Returns whether either happened.
     pub(crate) fn sleep(&mut self, wait: std::time::Duration) -> Result<bool, Stop> {
-        if self.in_flight.is_empty() {
-            std::thread::sleep(wait);
-            return Ok(false);
-        }
         let before = self.in_flight.len();
         self.reap(Some(wait));
-        Ok(self.in_flight.len() < before)
+        Ok(self.in_flight.len() < before || std::mem::take(&mut self.woken))
     }
 
     /// Every `pending` run this process runs, in `id` order: after `decree retry`, a delivered
@@ -679,7 +711,7 @@ impl Pipeline {
         let ctx = self.ctx.clone();
         let project = Arc::clone(&self.project);
         let notes = self.report.as_ref().map(Reporter::notes);
-        let tx = self.done_tx.clone();
+        let tx = self.signal_tx.clone();
         let handle = std::thread::spawn(move || {
             let notes = notes.as_ref();
             // A panic in the run is that run's error: the worker still reports back, so the
@@ -712,21 +744,26 @@ impl Pipeline {
                     "it panicked: {what}"
                 ))))
             });
-            let _ = tx.send(Done { id, file, result });
+            let _ = tx.send(Signal::Done(Done { id, file, result }));
         });
         self.workers.push(handle);
     }
 
     /// Collect the runs that stopped: each one ready now, or, with `wait`, the first to stop
-    /// within it and those ready after it. A run that ended in `failed`, or stopped with an
-    /// error, is reported, and the others go on.
+    /// or `wake` within it and those ready after it. A `wake` sets `woken`. A run that ended
+    /// in `failed`, or stopped with an error, is reported, and the others go on.
     fn reap(&mut self, wait: Option<std::time::Duration>) {
-        let first = match wait {
-            Some(wait) if !self.in_flight.is_empty() => self.done_rx.recv_timeout(wait).ok(),
-            _ => None,
-        };
-        let mut done: Vec<Done> = first.into_iter().collect();
-        done.extend(self.done_rx.try_iter());
+        // The pipeline holds a sender, so the channel never disconnects: a wait lasts until a
+        // signal or the timeout.
+        let first = wait.and_then(|wait| self.signal_rx.recv_timeout(wait).ok());
+        let signals: Vec<Signal> = first.into_iter().chain(self.signal_rx.try_iter()).collect();
+        let mut done = Vec::new();
+        for signal in signals {
+            match signal {
+                Signal::Done(d) => done.push(d),
+                Signal::Wake => self.woken = true,
+            }
+        }
         for Done { id, file, result } in done {
             self.in_flight.remove(&id);
             match result {

@@ -22,10 +22,8 @@ use crate::trace::{
 };
 
 /// Run `decree emit`: read stdin as a message, check the emit against the emitting state's
-/// `emits`, `max_depth` and the target machine's `data`, then queue it. Stdin that starts
-/// with frontmatter is a whole message: its frontmatter, less the keys decree sets, is the new
-/// message's, and `--machine` and `--param` override it. Otherwise stdin is the body. Prints
-/// the new id; a machine whose `queue` is full refuses it (`DecreeError::QueueFull`).
+/// `emits`, `max_depth` and the target machine's `data`, then queue it (`emit`). Prints the
+/// new id; a machine whose `queue` is full refuses it (`DecreeError::QueueFull`).
 pub fn run(
     project_root: &Path,
     machine: Option<&str>,
@@ -33,15 +31,83 @@ pub fn run(
     format: Format,
 ) -> Result<(), DecreeError> {
     let project = Project::load(project_root)?;
-    let max_depth = crate::commands::check::max_depth(&project)?;
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text)?;
-    let (mut message, from_stdin) = read_message(text)?;
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let id = emit(
+        &project,
+        Emit {
+            input: Input::Stdin(text),
+            machine,
+            params: Params::Flags(params),
+            emitter: var("DECREE_MACHINE").zip(var("DECREE_STATE")),
+            parent: var("DECREE_MESSAGE_ID"),
+            traceparent: var(TRACEPARENT_ENV),
+            tracestate: var(TRACESTATE_ENV),
+        },
+    )?;
+    print_queued(&id, format)
+}
+
+/// What a message to queue is made from: `decree emit`'s stdin and environment, or the
+/// socket's `emit` (docs/reference/socket.md).
+pub(crate) struct Emit<'a> {
+    pub(crate) input: Input,
+    /// `--machine`: overrides the frontmatter's.
+    pub(crate) machine: Option<&'a str>,
+    pub(crate) params: Params<'a>,
+    /// The emitting run's machine and state (`DECREE_MACHINE`, `DECREE_STATE`), whose
+    /// `emits` must name the target. None when no run emits.
+    pub(crate) emitter: Option<(String, String)>,
+    /// The emitting run (`DECREE_MESSAGE_ID`): the new message's `parent`, one deeper.
+    pub(crate) parent: Option<String>,
+    pub(crate) traceparent: Option<String>,
+    pub(crate) tracestate: Option<String>,
+}
+
+/// The text of the message.
+pub(crate) enum Input {
+    /// As `decree emit` reads stdin: a whole message if it starts with frontmatter, else
+    /// the body.
+    Stdin(String),
+    /// The body, byte for byte.
+    Body(String),
+}
+
+/// The params set over the message's.
+pub(crate) enum Params<'a> {
+    /// `--param k=v`, each typed as the target's `data` names (`parse_params`).
+    Flags(&'a [String]),
+    /// Values already typed.
+    Values(Mapping),
+}
+
+impl Params<'_> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Params::Flags(flags) => flags.is_empty(),
+            Params::Values(values) => values.is_empty(),
+        }
+    }
+}
+
+/// Check `e` as `decree emit` does and queue the message it makes (docs/reference/cli.md,
+/// emit): the one function `decree emit` and the socket's `emit` share. Stdin that starts
+/// with frontmatter is a whole message: its frontmatter, less the keys decree sets, is the
+/// new message's, and `machine` and `params` override it. Returns the new id, once the
+/// message is on disk (`message::queue`); a machine whose `queue` is full refuses it
+/// (`DecreeError::QueueFull`) and nothing is written.
+pub(crate) fn emit(project: &Project, e: Emit<'_>) -> Result<String, DecreeError> {
+    let max_depth = crate::commands::check::max_depth(project)?;
+    let (mut message, from_stdin) = match e.input {
+        Input::Stdin(text) => read_message(text)?,
+        Input::Body(body) => (Message::new(body), false),
+    };
+    let machine = e.machine;
 
     // The machine: `--machine`, else the frontmatter's, checked as `decree check` does.
     if let Some(machine) = machine {
-        target(&project, machine)?;
+        target(project, machine)?;
         message.set("machine", machine);
     } else if !from_stdin {
         return Err(DecreeError::Other(
@@ -60,11 +126,11 @@ pub fn run(
         .map_err(|errors| invalid(errors, from_stdin && machine.is_none()))?;
     let machine = machine.as_str();
 
-    if let (Some(from), Some(state)) = (var("DECREE_MACHINE"), var("DECREE_STATE")) {
-        check_emits(&project, &from, &state, machine)?;
+    if let Some((from, state)) = &e.emitter {
+        check_emits(project, from, state, machine)?;
     }
-    if let Some(parent) = var("DECREE_MESSAGE_ID") {
-        let depth = parent_depth(&project, &parent)? + 1;
+    if let Some(parent) = e.parent {
+        let depth = parent_depth(project, &parent)? + 1;
         if depth > max_depth {
             return Err(DecreeError::Other(format!(
                 "depth {depth} exceeds max_depth {max_depth} (set {MAX_DEPTH_VAR} to change it): \
@@ -76,8 +142,11 @@ pub fn run(
         message.set("depth", u64::from(depth));
     }
     message.set("trigger", "emit");
-    let target = target(&project, machine)?;
-    let flags = parse_params(target, params)?;
+    let target = target(project, machine)?;
+    let flags = match &e.params {
+        Params::Flags(flags) => parse_params(target, flags)?,
+        Params::Values(values) => values.clone(),
+    };
     if !flags.is_empty() {
         let mut params = match message.frontmatter.get("params") {
             Some(Value::Mapping(params)) => params.clone(),
@@ -88,10 +157,38 @@ pub fn run(
     }
     // A script's `TRACEPARENT` names its span: the new message's run joins the trace under
     // it (docs/reference/observability.md, Traces). An invalid one is left out.
-    let incoming = Incoming::new(
-        var(TRACEPARENT_ENV).as_deref(),
-        var(TRACESTATE_ENV).as_deref(),
+    set_trace(
+        &mut message,
+        e.traceparent.as_deref(),
+        e.tracestate.as_deref(),
     );
+    if let Err(errors) = message::validate(&message, &project.machines, &project.machine_ids) {
+        return Err(invalid(errors, from_stdin && e.params.is_empty()));
+    }
+
+    // A full queue refuses the message and writes nothing (exit 75): the sender keeps it.
+    match admission::admit(&project.decree_dir, &project.machines, &mut message)? {
+        Admission::Queued(id) => Ok(id),
+        Admission::Full {
+            machine,
+            waiting,
+            bound,
+        } => Err(DecreeError::QueueFull {
+            machine,
+            waiting,
+            bound,
+        }),
+    }
+}
+
+/// Set `traceparent` and `tracestate` on `message` from a W3C Trace Context the sender
+/// gave; an invalid `traceparent` is left out, and `tracestate` with it.
+pub(crate) fn set_trace(
+    message: &mut Message,
+    traceparent: Option<&str>,
+    tracestate: Option<&str>,
+) {
+    let incoming = Incoming::new(traceparent, tracestate);
     if let Some(parent) = &incoming.parent {
         message.set(
             TRACEPARENT_KEY,
@@ -100,17 +197,6 @@ pub fn run(
     }
     if let Some(tracestate) = incoming.tracestate {
         message.set(TRACESTATE_KEY, tracestate);
-    }
-    if let Err(errors) = message::validate(&message, &project.machines, &project.machine_ids) {
-        return Err(invalid(errors, from_stdin && params.is_empty()));
-    }
-
-    // A full queue refuses the message and writes nothing (exit 75): the sender keeps it.
-    match admission::admit(&project.decree_dir, &project.machines, &mut message)? {
-        Admission::Queued(id) => print_queued(&id, format),
-        Admission::Full {
-            machine, waiting, ..
-        } => Err(DecreeError::QueueFull { machine, waiting }),
     }
 }
 
