@@ -105,11 +105,12 @@ impl Project {
         run_of(&self.path(""), file)
     }
 
-    /// The names in `.decree/open/`.
+    /// The names in `.decree/open/`, but its `.gitignore`.
     fn open(&self) -> BTreeSet<String> {
         match fs::read_dir(self.path("open")) {
             Ok(entries) => entries
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name != ".gitignore")
                 .collect(),
             Err(_) => BTreeSet::new(),
         }
@@ -291,4 +292,94 @@ fn prune_leaves_no_file_for_a_removed_run() {
         assert!(p.path(&format!("runs/{id}")).is_dir(), "{id} is gone");
     }
     assert!(p.open().contains(&waiting));
+}
+
+/// `.decree/.gitignore` as `decree init` of 0.6.2 wrote it: no `open/` or `keys/` line.
+const GITIGNORE_0_6_2: &str = "\
+inbox/
+runs/
+schema/
+.env*
+!.env.example
+attention/
+process.log
+cache/
+ai-use.md
+machines/**
+!machines/**/
+!machines/*/order/**
+!machines/*/graph.md
+!machines/**/*.git.*
+";
+
+/// What decree writes into each folder it adds under `.decree/`.
+const SELF_IGNORE: &str = "# Written by decree: git ignores this folder and everything in it.\n*\n";
+
+/// `git` in `root`, which must succeed: its output.
+fn git(root: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@t")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@t")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// AC: in a project whose `.decree/.gitignore` is 0.6.2's, committed clean, a run left
+/// waiting for a reply (so `open/` holds it) and a message emitted with an idempotency key
+/// (so `keys/` holds it) leave `git status --porcelain` empty: each folder ignores itself.
+#[test]
+fn folders_decree_adds_ignore_themselves_in_a_0_6_project() {
+    let p = Project::new();
+    let root = p.tmp.path();
+    fs::write(p.path(".gitignore"), GITIGNORE_0_6_2).unwrap();
+    // The test helpers' ledger of the scripts they copy (`common::decree_at`).
+    fs::write(root.join(".gitignore"), ".decree/scripts/.shared\n").unwrap();
+    git(root, &["init", "-q"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "0.6.2 project"]);
+    assert_eq!(git(root, &["status", "--porcelain"]), "");
+
+    p.queue("a.md", "ask");
+    p.once(0);
+    let id = p.run_of("a.md");
+    assert_eq!(p.last_event(&id)["type"], "waiting");
+    assert_eq!(p.open(), set(&[&id]));
+    p.cmd(&["emit", "--machine", "hello", "--idempotency-key", "k1"])
+        .write_stdin("Go.\n")
+        .assert()
+        .success();
+    assert!(fs::read_dir(p.path("keys")).unwrap().count() > 1);
+
+    for dir in ["open", "keys"] {
+        let ignore = p.path(&format!("{dir}/.gitignore"));
+        assert_eq!(fs::read_to_string(ignore).unwrap(), SELF_IGNORE, "{dir}");
+    }
+    assert_eq!(
+        git(root, &["status", "--porcelain", "--untracked-files=all"]),
+        ""
+    );
+}
+
+/// AC: `open/` made by an earlier build, without its `.gitignore`, gets one at the next
+/// daemon start, and the reconcile treats it as no run: it stays, and no run is made of it.
+#[test]
+fn a_daemon_start_writes_a_missing_open_gitignore() {
+    let p = Project::new();
+    fs::create_dir_all(p.path("open")).unwrap();
+    fs::write(p.path("open/gone-1"), "").unwrap();
+    p.once(0);
+    assert_eq!(
+        fs::read_to_string(p.path("open/.gitignore")).unwrap(),
+        SELF_IGNORE
+    );
+    assert!(p.open().is_empty(), "{:?}", p.open());
+    assert_eq!(fs::read_dir(p.path("runs")).unwrap().count(), 0);
+    p.once(0);
+    assert!(p.path("open/.gitignore").is_file());
 }

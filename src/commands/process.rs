@@ -1265,6 +1265,6 @@ states:
         open::add(&decree, "gone-1").unwrap();
         let p = pipeline(root);
         assert!(p.pending().map_err(Stop::into_error).unwrap().is_empty());
-        assert_eq!(fs::read_dir(open::dir(&decree)).unwrap().count(), 0);
+        assert!(open::listed(&decree).unwrap().is_empty());
     }
 }

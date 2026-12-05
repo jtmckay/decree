@@ -1059,6 +1059,7 @@ mod tests {
         let open: Vec<String> = std::fs::read_dir(decree.join("open"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != crate::layout::GITIGNORE_FILE)
             .collect();
         assert_eq!(open, won.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
         assert!(!decree.join("inbox/a.md").exists());

@@ -87,7 +87,7 @@ impl Keys {
     /// Lock `keys/` under `decree_dir`, creating it, waiting for another holder.
     pub fn lock(decree_dir: &Path) -> Result<Keys, MessageError> {
         let dir = decree_dir.join(KEYS_DIR);
-        std::fs::create_dir_all(&dir).map_err(io_err(&dir))?;
+        crate::layout::create_ignored_dir(&dir).map_err(io_err(&dir))?;
         let lock = flock(&dir.join(".lock"))?;
         Ok(Keys { dir, _lock: lock })
     }
@@ -211,6 +211,23 @@ fn io_err(path: &Path) -> impl Fn(io::Error) -> MessageError + '_ {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn the_keys_folder_ignores_itself_and_the_sweep_keeps_its_gitignore() {
+        let tmp = TempDir::new().unwrap();
+        let keys = Keys::lock(tmp.path()).unwrap();
+        let ignore = tmp
+            .path()
+            .join(KEYS_DIR)
+            .join(crate::layout::GITIGNORE_FILE);
+        assert_eq!(
+            std::fs::read_to_string(&ignore).unwrap(),
+            crate::layout::SELF_IGNORE
+        );
+        let later = Utc::now() + KEPT + TimeDelta::hours(1);
+        keys.put("k1", "a-1", later).unwrap();
+        assert!(ignore.is_file());
+    }
 
     #[test]
     fn a_key_is_one_to_255_printable_ascii() {

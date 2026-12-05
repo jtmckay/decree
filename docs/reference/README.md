@@ -109,7 +109,9 @@ Each building block has its own directory in `.decree/`:
   daemon.sock                       # the socket a running daemon listens on, removed when it exits; never committed (socket.md)
   attention/<id>.md                 # a run that needs a person: what happened and the command; one that holds stops its group's runs (cli.md, Attention)
   open/<id>                          # empty: a run that has not finished, the runs a daemon pass reads; derived from the logs, safe to delete (messages.md, Open runs)
+  open/.gitignore                    # `*`: the folder ignores itself, written when decree creates it
   keys/<sha256 of the key>           # an `idempotency_key` a message was queued with: the first id and the time, kept 24 hours; never committed (messages.md, Retries)
+  keys/.gitignore                    # `*`: the folder ignores itself, written when decree creates it
 ```
 
 `plugins/`, `system.md` and each machine's `order/`, `graph.md` and `state/**/*.git.*` are committed to git; `inbox/`, `runs/`, the rest of `machines/`, `cache/`, `archive/`, `process.log`, `daemon.sock`, `attention/`, `open/`, `keys/` and the `.env*` files but `.env.example` are not. A run folder may also hold `received/` (delivered replies, [Replies](messages.md#replies)), `request.json` and `reply.json` (in a router run, [Model](runs.md#model)).

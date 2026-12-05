@@ -1733,6 +1733,63 @@ fn clean_tree_names_a_failed_run_and_not_one_that_never_started() {
     }
 }
 
+/// `.decree/.gitignore` as `decree init` of 0.6.2 wrote it: no `open/` or `keys/` line.
+const GITIGNORE_0_6_2: &str = "\
+inbox/
+runs/
+schema/
+.env*
+!.env.example
+attention/
+process.log
+cache/
+ai-use.md
+# Installed from plugins/; a machine's order/ and graph.md, and any *.git.* file (such as order.git.txt), are committed.
+machines/**
+!machines/**/
+!machines/*/order/**
+!machines/*/graph.md
+!machines/**/*.git.*
+";
+
+/// A project made by 0.6.2, its `.decree/.gitignore` unedited, runs `decree_develop`: the
+/// run's own `open/<id>` and the `keys/` its emit wrote ignore themselves, so `clean_tree`
+/// passes while the run is open, and the run finishes with nothing left untracked.
+#[test]
+fn clean_tree_passes_in_a_project_whose_gitignore_is_0_6_2s() {
+    let p = Project::init();
+    fs::write(p.root().join(".decree/.gitignore"), GITIGNORE_0_6_2).unwrap();
+    p.commit_all("a 0.6.2 project");
+    let out = p
+        .decree(&["emit", "--machine", "develop", "--idempotency-key", "k1"])
+        .write_stdin(MESSAGE)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let id = String::from_utf8(out).unwrap().trim().to_string();
+    p.decree(&["daemon", "--once"])
+        .env("PATH", p.path())
+        .env(
+            "CLAUDE_DO",
+            "case \"$prompt\" in *senior*) echo hi > hello.txt ;; esac",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        p.run_dir(&id).join("clean_tree").exists(),
+        "{:?}",
+        p.events(&id)
+    );
+    assert_eq!(p.outcome(&id), "done");
+    assert_eq!(p.commits()[0], "Add a greeting");
+    assert_eq!(
+        p.git(&["status", "--porcelain", "--untracked-files=all"]),
+        ""
+    );
+}
+
 /// The output of run `id`'s `clean_tree`.
 fn clean_tree_log(p: &Project, id: &str) -> String {
     let events = p.events(id);

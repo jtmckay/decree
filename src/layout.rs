@@ -2,6 +2,7 @@
 //! messages, grouped by domain: each machine owns `machines/<name>/`, which holds its
 //! `machine.yml`, `graph.md`, `scripts/`, `cron/`, `state/` and `order/`.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub const DECREE_DIR: &str = ".decree";
@@ -94,4 +95,64 @@ pub fn machine_dir(decree_dir: &Path, machine: &str) -> PathBuf {
 /// scripts.
 pub fn state_dir(project_root: &Path, machine: &str) -> PathBuf {
     machine_dir(&project_root.join(DECREE_DIR), machine).join(STATE_DIR)
+}
+
+/// What `create_ignored_dir` writes into `<folder>/.gitignore`: a comment naming decree,
+/// then `*`, so git ignores the folder whatever the project's own ignore files say, as
+/// Python's `venv` and pytest's `.pytest_cache/` ignore themselves.
+pub const SELF_IGNORE: &str =
+    "# Written by decree: git ignores this folder and everything in it.\n*\n";
+
+/// Create `dir` (and its parents) if missing, and write `dir/.gitignore` holding
+/// `SELF_IGNORE` if that file is missing: every folder decree adds under `.decree/` after
+/// 0.6 (`open/`, `keys/`) is made through here, so a project whose `.decree/.gitignore`
+/// predates it needs no edit. An existing `.gitignore` is left as it is.
+pub fn create_ignored_dir(dir: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    ignore_itself(dir)
+}
+
+/// Write `dir/.gitignore` holding `SELF_IGNORE` if it is missing; `dir` must exist.
+pub fn ignore_itself(dir: &Path) -> io::Result<()> {
+    let path = dir.join(GITIGNORE_FILE);
+    if path.exists() {
+        return Ok(());
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => io::Write::write_all(&mut file, SELF_IGNORE.as_bytes()),
+        // Another process wrote it first.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn create_ignored_dir_writes_its_gitignore_once() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("a").join("open");
+        create_ignored_dir(&dir).unwrap();
+        let ignore = dir.join(GITIGNORE_FILE);
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), SELF_IGNORE);
+        assert!(SELF_IGNORE.starts_with("# ") && SELF_IGNORE.contains("decree"));
+        assert!(SELF_IGNORE.lines().any(|l| l == "*"));
+        // An existing file, even one a person edited, is left as it is.
+        std::fs::write(&ignore, "*\n").unwrap();
+        create_ignored_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&ignore).unwrap(), "*\n");
+    }
+
+    #[test]
+    fn ignore_itself_needs_the_folder() {
+        let tmp = TempDir::new().unwrap();
+        assert!(ignore_itself(&tmp.path().join("missing")).is_err());
+    }
 }

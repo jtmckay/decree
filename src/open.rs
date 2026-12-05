@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::interpreter::{io_err, Context, InterpreterError};
-use crate::layout::{DECREE_DIR, OPEN_DIR, RUNS_DIR};
+use crate::layout::{create_ignored_dir, ignore_itself, DECREE_DIR, OPEN_DIR, RUNS_DIR};
 use crate::message::is_valid_id;
 
 /// `<decree_dir>/open/`.
@@ -26,7 +26,7 @@ pub fn dir(decree_dir: &Path) -> PathBuf {
 /// Write `<decree_dir>/open/<id>`: run `id` is open. Writing it again is harmless.
 pub fn add(decree_dir: &Path, id: &str) -> io::Result<()> {
     let dir = dir(decree_dir);
-    fs::create_dir_all(&dir)?;
+    create_ignored_dir(&dir)?;
     fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -106,9 +106,13 @@ pub fn drop_finished(ctx: &Context, id: &str) -> Result<bool, InterpreterError> 
 }
 
 /// At a daemon start, after `recover` has `record`ed or `release`d every run folder: delete
-/// each name in `open/` whose run folder is gone.
+/// each name in `open/` whose run folder is gone, and write `open/.gitignore` if `open/`
+/// exists without it (a folder an earlier build made).
 pub fn drop_gone(decree_dir: &Path) -> Result<(), InterpreterError> {
     let open_dir = dir(decree_dir);
+    if open_dir.is_dir() {
+        ignore_itself(&open_dir).map_err(io_err(&open_dir.join(crate::layout::GITIGNORE_FILE)))?;
+    }
     let runs_dir = decree_dir.join(RUNS_DIR);
     for id in listed(decree_dir).map_err(io_err(&open_dir))? {
         if !runs_dir.join(&id).is_dir() {
@@ -150,5 +154,31 @@ mod tests {
         }
         drop_gone(&decree).unwrap();
         assert_eq!(listed(&decree).unwrap(), ["here"]);
+    }
+
+    #[test]
+    fn add_writes_the_folders_gitignore_and_listed_skips_it() {
+        let tmp = TempDir::new().unwrap();
+        let decree = tmp.path().join(DECREE_DIR);
+        add(&decree, "a-1").unwrap();
+        let ignore = dir(&decree).join(crate::layout::GITIGNORE_FILE);
+        assert_eq!(
+            fs::read_to_string(&ignore).unwrap(),
+            crate::layout::SELF_IGNORE
+        );
+        assert_eq!(listed(&decree).unwrap(), ["a-1"]);
+    }
+
+    #[test]
+    fn drop_gone_writes_a_missing_gitignore_and_keeps_it() {
+        let tmp = TempDir::new().unwrap();
+        let decree = tmp.path().join(DECREE_DIR);
+        // `open/` as an earlier build left it: no `.gitignore`.
+        fs::create_dir_all(dir(&decree)).unwrap();
+        drop_gone(&decree).unwrap();
+        let ignore = dir(&decree).join(crate::layout::GITIGNORE_FILE);
+        assert!(ignore.is_file());
+        drop_gone(&decree).unwrap();
+        assert!(ignore.is_file(), "the reconcile does not treat it as a run");
     }
 }
