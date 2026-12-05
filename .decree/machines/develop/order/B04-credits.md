@@ -14,7 +14,8 @@ Prior art: AMQP's `basic.qos` prefetch count, Reactive Streams' `request(n)`, HT
 - **Credits** of a machine = its `queue` minus the messages counted against it (B02's count). A machine without `queue` has no bound: its credits are `null`, and the docs say a sender must then bound itself.
 - **`credits`** method, `{ "machines": ["<m>", …]? }` (all machines when absent): result `{ "machines": { "<m>": <n or null>, … } }`. An unknown machine name is `-32602`.
 - **`credits.watch`** method, same params: result is the same as `credits`, and from then on the daemon sends a `credits` notification on that connection, `{ "machines": { "<m>": <n or null> } }` with only the machines whose credits changed, each time one does: a message queued (by any writer this daemon sees), claimed, or a machine's `queue` edited and reloaded. A notification is sent no more often than every change, and changes may be coalesced: the sender acts on the latest value. A machine added or removed by a reload is in the next notification (`null`, a number, or absent when removed, with a removed machine listed as removed: decide the shape and put it in the schema).
-- **Changes made by another process** (a `decree emit` from a shell, a second daemon claiming) reach watchers on the daemon's next pass, which their `wake` (B03) makes immediate for the CLI.
+- **Changes this daemon makes are pushed, not polled.** Its own claims, arrivals, queueing (socket or cron), and machine reloads tell the credits monitor directly, as they happen.
+- **Changes made by another process** (a `decree emit` from a shell, a second daemon claiming) reach watchers when this daemon next looks: at once on a `wake` (B03), which the CLI sends, and otherwise at the daemon's `--interval`, the same backstop every other outside change has. There is no fixed sub-second tick: a daemon with watchers and nothing happening reads `inbox/` no more often than once per `--interval`.
 - **The count is the truth, the credits are advice.** A sender that sends within its credits can still get `-32001` (another writer took the place first), and must handle it by keeping the message and waiting for the next `credits` notification.
 - `schema/v1/openrpc.json` describes both methods and the notification.
 
@@ -44,6 +45,10 @@ Prior art: AMQP's `basic.qos` prefetch count, Reactive Streams' `request(n)`, HT
 - **Given** the same watching client
   **When** `decree emit` from a shell queues a message for that machine
   **Then** the client gets the lower value within a second
+
+- **Given** `decree daemon --interval 1h` with a watching client and nothing to do
+  **When** a second passes, and then the daemon claims a message it was woken for
+  **Then** the monitor did not read `inbox/` in that second (a test that counts its looks), and the claim's new credits reach the client within a second
 
 - **Given** a watching client
   **When** the machine's `queue` is edited from 2 to 5 and the daemon reloads it

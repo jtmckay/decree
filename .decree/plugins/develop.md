@@ -14,6 +14,9 @@ scripts:
       invariant is proven on the line above.
     - No new dependency unless the message allows it.
     - `cargo test` must pass before you end; run the narrowest test first while working.
+    - When you change `schema/` or an official plugin (`plugins/decree_*.md`), run
+      `decree install` with the built binary (`target/release/decree`) in `examples/project`,
+      so its installed copies match; `decree check` there must print no `out of date`.
   gate.sh: |
     #!/usr/bin/env bash
     # develop's gate: the project's own checks, also kept in gate.log for fix. It

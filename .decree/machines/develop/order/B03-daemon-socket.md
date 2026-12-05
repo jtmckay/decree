@@ -22,7 +22,7 @@ Prior art: JSON-RPC 2.0 (the current and only maintained version), framed one me
 ### The socket
 
 - `decree daemon` and `decree daemon --once` listen on **`.decree/daemon.sock`** while they run, and remove it when they exit. `src/templates/gitignore` ignores it, so a running daemon never makes the work tree look dirty (`clean_tree`).
-- **One owner per project.** At start the daemon tries to connect to an existing socket: if a daemon answers, this one runs without a socket and prints ``decree daemon: <path> is served by another daemon; this one polls``. If the connect is refused (a stale file from a crash), it deletes the file and binds. If the path is longer than the platform's `sun_path` allows, it runs without a socket and prints that it polls, and why.
+- **One owner per project, decided by a lock, not by connecting.** At start the daemon takes a non-blocking exclusive `flock` on `inbox/.daemon.lock` (beside B02's queue locks, in a folder every project's `.gitignore` already ignores) and holds it until it exits. The holder owns the socket: it deletes whatever file is at the path (a stale socket from a crash can only be stale, since no other daemon holds the lock) and binds. A daemon that cannot take the lock runs without a socket and prints ``decree daemon: <path> is served by another daemon; this one polls``. The owner removes the socket on exit while it still holds the lock, so it never removes another daemon's. Deciding by connect-then-delete is not enough: two daemons starting together after a crash can both see the stale socket refuse, and the second to delete removes the first's live socket. This is the pidfile pattern of `flock(1)` and of daemons that hold a lock on their pidfile for their lifetime. If the path is longer than the platform's `sun_path` allows, the owner runs without a socket and prints that it polls, and why.
 - **Access:** the socket's mode lets exactly those who may write `inbox/` connect (the same owner and group, no wider). Being able to connect is the same power as writing a message, and no more. Say so in `SECURITY.md`.
 - **Protocol:** JSON-RPC 2.0, one JSON object per line (UTF-8, `\n`-terminated, no embedded newlines), in both directions on one connection. Requests, notifications and responses as the spec defines. Batches are allowed, as the spec requires.
 - **Methods** (this order; B04 and B05 add more):
@@ -88,6 +88,10 @@ Prior art: JSON-RPC 2.0 (the current and only maintained version), framed one me
 - **Given** a running daemon that owns the socket
   **When** a second `decree daemon` starts in the same project
   **Then** it prints that the socket is served by another daemon and polls; and a daemon started after a crash left a stale socket file binds it
+
+- **Given** a stale socket file left by a crash
+  **When** two daemons start at the same moment (a test that starts them together, repeated)
+  **Then** exactly one listens, a client connecting at the path reaches that one, and when the other exits the socket is still there and still answers
 
 - **Given** every method's result in the tests above
   **When** it is validated against `schema/v1/openrpc.json`

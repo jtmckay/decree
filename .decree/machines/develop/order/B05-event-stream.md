@@ -15,10 +15,11 @@ Prior art: Server-Sent Events' `Last-Event-ID` and Kafka/JetStream consumer offs
 
 - **`events.subscribe`** method, `{ "after": "<cursor>"?, "machines": ["<m>", …]? }`. Result `{ "cursor": "<cursor>" }`, the position now. Then the daemon sends an `event` notification on that connection for every event appended to a run's `events.jsonl` after the cursor, in each run's `seq` order: `{ "cursor": "<cursor>", "run": "<run id>", "machine": "<root run's machine>", "event": { …the line as written… } }`. `machines` limits it to runs whose root run's machine is one of them.
 - **The cursor** is an opaque string to the client. Choose its form and say why in the decision. A sensible one is the event's `at` time; whatever the choice, it must allow the replay below to be correct at least once across several writers (threads, other processes, the CLI's `cancel` and `retry`), whose events are not appended in one global order. Replay may repeat events near the cursor; it must never skip one. A client tells a repeat by `(run, event.seq)`; the docs say so, and suggest it as a dedupe key (for NATS JetStream, `Nats-Msg-Id: <run>:<seq>`).
+- **The wall clock may step backwards** (an NTP correction, a VM restored from a snapshot). A cursor that is a time must still never skip: an event written after a client was given cursor `C` must not carry a time before `C`. So the daemon keeps the latest cursor it has issued, its high-water mark, in `open/.cursor` (B08 makes `open/` ignore itself; readers of `open/` skip dot-files), written before the cursor is sent; and every writer of `events.jsonl` (`EventLog`, in the daemon and in the CLI) stamps `ts` as the later of the clock and that mark. A clock that steps back then holds `ts` at the mark until it catches up, so order is kept. The time is read immediately before the line's single write, with nothing that can block in between; the docs name the one window left (a writer stopped between reading the time and its write for longer than the cursor's margin) and how wide it is. A daemon that sees the clock behind the mark prints once ``decree daemon: the clock is behind the event cursor by <d>; event times are held at the cursor until it catches up``.
 - **Without `after`**, the stream starts with the events written after the subscribe (no replay).
 - **With `after`**, the daemon first replays every event after the cursor, from the runs in `open/` (B01) and from runs that finished after the cursor, then streams live ones, with no gap and no event both missed and not replayed in between. Finding runs that finished after the cursor may read the last line of every run (messages.md, Run status: one small read each); this happens once per subscribe, not per pass. A cursor older than any run still on disk (pruned) replays what is still there, and the result says so: `{ "cursor": …, "truncated": true }`.
 - **Events written by this daemon** are sent as they are appended (`EventLog`'s append is the one place to hook).
-- **Events written by another process** (the CLI's `cancel` and `retry`, a second daemon, a script's own writes if any) are sent when this daemon next looks: on a `wake` (B03), which those CLI commands send, and on each pass, by reading the new lines of the runs in `open/` past what it has already sent. Keep, per open run, how far it has been sent; forget it when the run leaves `open/`, after sending its last lines.
+- **Events written by another process** (the CLI's `cancel` and `retry`, a second daemon, a script's own writes if any) are sent when this daemon next looks: at once on a `wake` (B03), which those CLI commands send, and otherwise at the daemon's `--interval`, by reading the new lines of the runs in `open/` past what it has already sent. There is no fixed sub-second look: this daemon's own appends are handed over as they are written, so a daemon with subscribers and nothing happening reads the logs no more often than once per `--interval`. Keep, per open run, how far it has been sent; forget it when the run leaves `open/`, after sending its last lines.
 - **Slow clients** never slow a run: each subscription has a bounded buffer. A client that falls behind past it is sent a final `events.overflow` notification with the cursor of the last event sent, and its subscription ends; it resubscribes with that cursor and gets the rest by replay. Choose the bound and document it.
 - `schema/v1/openrpc.json` describes the method, the result and both notifications; the `event` field refers to `schema/v1/events.schema.json`.
 
@@ -54,6 +55,14 @@ Prior art: Server-Sent Events' `Last-Event-ID` and Kafka/JetStream consumer offs
 - **Given** a subscription with `machines: ["a"]`
   **When** runs of machines `a` and `b` (and a child run of `a`'s run, of machine `b`) write events
   **Then** the client receives the events of `a`'s runs and of that child, and none of `b`'s own runs
+
+- **Given** a client that received cursor `C`, and a clock that then steps back by a minute (a test seam for the clock; no real clock change)
+  **When** runs write events and the client resubscribes with `after: C`
+  **Then** every event written after `C` was issued is replayed, none carries a `ts` before `C`, and the daemon printed the clock notice once
+
+- **Given** `decree daemon --interval 1h` with a subscribed client and nothing happening
+  **When** a second passes
+  **Then** the feed read no run's log in that second (a test that counts its reads)
 
 - **Given** a client that stops reading
   **When** more events are written than its buffer holds
