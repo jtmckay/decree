@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/cli/emit.schema.json",
   "title": "decree emit --format json",
-  "description": "What `decree emit --format json` prints on stdout: the id and path of a new message for a machine, queued in .decree/inbox/. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
+  "description": "What `decree emit --format json` prints on stdout: the id and path of a new message for a machine, queued in .decree/inbox/, or of the first message with its idempotency_key. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
   "type": "object",
   "required": [
     "id",
@@ -16,7 +16,11 @@
     },
     "path": {
       "type": "string",
-      "description": "The queued file, relative to the project root: .decree/inbox/<id>.md."
+      "description": "The queued file, relative to the project root: .decree/inbox/<id>.md. With `duplicate`, where the first message is now: .decree/inbox/<id>.md while it is queued, else .decree/runs/<id>/message.md."
+    },
+    "duplicate": {
+      "const": true,
+      "description": "Present only when nothing was queued: the message's idempotency_key was taken within the last 24 hours by the message `id` (--idempotency-key)."
     }
   },
   "examples": [

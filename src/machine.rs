@@ -38,6 +38,9 @@ struct Machine {
     pub concurrency: Option<u32>,
     /// Machines that share their slots, such as those editing one work tree; V14, V20.
     pub concurrency_group: Option<String>,
+    /// How many of this machine's messages may wait in `inbox/`; as written, so V22 can
+    /// report a value that is not a whole number of at least 1 at its line.
+    pub queue: Option<serde_norway::Value>,
     #[serde(default)]
     pub onentry: Vec<String>,
     #[serde(default)]
@@ -518,6 +521,9 @@ pub struct LoadedMachine {
     /// `concurrency_group`: the machines that name the same group share its slots, so
     /// at most `concurrency` runs of all of them execute at once.
     pub concurrency_group: Option<String>,
+    /// `queue`, as written: how many of this machine's messages may wait in `inbox/`,
+    /// unclaimed (docs/reference/machines.md, Concurrency). `None` is no bound; V22 checks it.
+    pub queue: Option<serde_norway::Value>,
     pub nodes: Vec<Node>,
 }
 
@@ -534,6 +540,12 @@ impl LoadedMachine {
     /// run waiting for a reply, a timer or a child is not executing.
     pub fn concurrency(&self) -> usize {
         self.concurrency.map_or(1, |n| n.max(1) as usize)
+    }
+
+    /// How many of this machine's messages may wait in `inbox/` (`queue`), or `None` for no
+    /// bound. A value V22 refuses is no bound here: such a machine never loads to run.
+    pub fn queue_bound(&self) -> Option<usize> {
+        queue_bound(self.queue.as_ref()?)
     }
 
     /// Whose slots a run of this machine takes: its `concurrency_group`'s, `group/<name>`,
@@ -567,6 +579,14 @@ impl LoadedMachine {
     }
 }
 
+/// A `queue` value as a bound: a whole number of at least 1 (V22), else `None`.
+pub(crate) fn queue_bound(value: &serde_norway::Value) -> Option<usize> {
+    value
+        .as_u64()
+        .filter(|&n| n >= 1)
+        .and_then(|n| usize::try_from(n).ok())
+}
+
 /// Flatten a parsed machine into its arena.
 fn flatten(id: &str, machine: Machine) -> LoadedMachine {
     let root = Node {
@@ -592,6 +612,7 @@ fn flatten(id: &str, machine: Machine) -> LoadedMachine {
         env_file: machine.env_file,
         concurrency: machine.concurrency,
         concurrency_group: machine.concurrency_group,
+        queue: machine.queue,
         nodes,
     }
 }

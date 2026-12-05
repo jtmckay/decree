@@ -298,12 +298,15 @@ fn emit_event_retry_status_and_daemon_once() {
     assert!(p.root().join(format!(".decree/inbox/{reply}.md")).is_file());
 
     // retry: a waiting run cannot be retried (1, nothing on stdout); a failed one is
-    // pending in its state, and says so.
+    // pending in its state, and says so; it has no parent, so it redrives none.
     let (code, stdout, _) = run(p.root(), &["retry", &deploy, "--format", "json"], "");
     assert_eq!((code, stdout.as_str()), (1, ""));
     p.touch("ok.flag");
     let (_, doc) = p.json(&["retry", &flaky], "", schema::CLI_RETRY_SCHEMA, false);
-    assert_eq!(doc, serde_json::json!({ "id": flaky, "state": "work" }));
+    assert_eq!(
+        doc,
+        serde_json::json!({ "id": flaky, "state": "work", "redriven": [] })
+    );
 }
 
 /// An active run: `status` names the script it is running now.

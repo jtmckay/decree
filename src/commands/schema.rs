@@ -232,14 +232,18 @@ mod tests {
             let on_disk = std::fs::read_to_string(root.join(name)).unwrap();
             assert!(on_disk == text, "{name} differs from schema/{name}");
         }
-        // The repository folder also holds the changelog of `v1`, which decree does not write.
+        // The repository folder also holds the changelog of `v1` and the OpenRPC document of
+        // the daemon's socket (docs/reference/socket.md), which decree does not write.
+        let published = ["v1/CHANGELOG.md", "v1/openrpc.json"];
         let extra: Vec<String> = others(&root)
             .unwrap()
             .into_iter()
-            .filter(|name| name != "v1/CHANGELOG.md")
+            .filter(|name| !published.contains(&name.as_str()))
             .collect();
         assert!(extra.is_empty(), "{extra:?}");
-        assert!(root.join("v1/CHANGELOG.md").is_file());
+        for name in published {
+            assert!(root.join(name).is_file(), "{name}");
+        }
     }
 
     fn files(dir: &Path) -> Vec<String> {

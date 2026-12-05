@@ -25,7 +25,7 @@ use crate::error::DecreeError;
 use crate::events::{current_state, first_text, text, EventLog};
 use crate::interpreter::recover::{mirror_state, RunStatus};
 use crate::interpreter::{io_err, Context};
-use crate::layout::{HOLD_FILE, INBOX_DIR, MESSAGE_FILE};
+use crate::layout::{DECREE_DIR, HOLD_FILE, INBOX_DIR, MESSAGE_FILE};
 use crate::machine::FAILED;
 use crate::message::{self, is_valid_id, Message, RunLock};
 use crate::reply;
@@ -176,5 +176,6 @@ fn cancel_one(ctx: &Context, id: &str, note: Option<&str>) -> Result<String, Dec
         _ => {}
     }
     attention::remove(&ctx.project_root, id)?;
+    crate::open::release(&ctx.project_root.join(DECREE_DIR), id)?;
     Ok(from.unwrap_or_else(|| "-".to_string()))
 }

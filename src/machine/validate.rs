@@ -1,4 +1,4 @@
-//! Validation (docs/reference/machines.md, Validation): rules V1–V21 on a machine's arena.
+//! Validation (docs/reference/machines.md, Validation): rules V1–V22 on a machine's arena.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -104,7 +104,7 @@ impl LoadedMachine {
         }
         targets.into_iter().filter_map(|t| self.enter(t)).collect()
     }
-    /// Run V1–V21 on this machine. `text` is the machine file, for root-level line numbers.
+    /// Run V1–V22 on this machine. `text` is the machine file, for root-level line numbers.
     pub fn validate(&self, text: &str, env: &CheckEnv) -> Vec<Problem> {
         let mut v = Validator {
             m: self,
@@ -135,6 +135,7 @@ impl LoadedMachine {
         v.v18_events();
         v.v20_cycles();
         v.v21_overlapping_events();
+        v.v22_queue();
         v.problems
     }
 }
@@ -787,6 +788,22 @@ impl Validator<'_> {
                     ),
                 );
             }
+        }
+    }
+
+    /// V22: `queue` is a whole number of at least 1.
+    fn v22_queue(&mut self) {
+        let Some(value) = &self.m.queue else {
+            return;
+        };
+        if crate::machine::queue_bound(value).is_none() {
+            let shown = serde_norway::to_string(value)
+                .map(|s| s.trim_end().to_string())
+                .unwrap_or_else(|_| "?".to_string());
+            self.push(
+                self.root_line("queue"),
+                format!("queue {shown} is not a whole number of at least 1 (V22)"),
+            );
         }
     }
 

@@ -2,7 +2,7 @@
 
 Every machine, the `emits` and `invokes` edges between them, and cron entry points.
 
-- [decree_order](machines/decree_order/graph.md): At daemon start, run each machine's order/ files one at a time in file-name order, once each, and again when a file changes.
+- [decree_order](machines/decree_order/graph.md): At daemon start, queue each machine's order/ files one at a time in file-name order, each as a top-level run of its own, once each, and again when a file changes.
 - [deploy](machines/deploy/graph.md): Build, ask a person to approve, then ship.
 - [develop](machines/develop/graph.md): Implement a message, then test it.
 - [hello](machines/hello/graph.md): Run one script.

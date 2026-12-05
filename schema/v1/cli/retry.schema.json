@@ -2,11 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/cli/retry.schema.json",
   "title": "decree retry --format json",
-  "description": "What `decree retry --format json` prints on stdout: the run made `pending` again and the state it continues in, which a running `decree daemon`, or the next `decree daemon --once`, continues. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
+  "description": "What `decree retry --format json` prints on stdout: the run made `pending` again, the state it continues in, and the parent runs the retry redrove, which a running `decree daemon`, or the next `decree daemon --once`, continues. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
   "type": "object",
   "required": [
     "id",
-    "state"
+    "state",
+    "redriven"
   ],
   "additionalProperties": false,
   "properties": {
@@ -17,12 +18,18 @@
     "state": {
       "type": "string",
       "description": "The atomic state the run continues in."
+    },
+    "redriven": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "The parent runs redriven, nearest first: each had ended because of this run (or of a run redriven with it) and waits on it again in its invoking state. Empty when none (docs/reference/cli.md, Retry)."
     }
   },
   "examples": [
     {
       "id": "20260101T000000.000000Z-000000",
-      "state": "implement"
+      "state": "implement",
+      "redriven": []
     }
   ]
 }

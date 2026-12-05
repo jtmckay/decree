@@ -151,8 +151,8 @@ scripts:
       `decree_order` plugin runs them at each daemon start (`decree daemon`, `decree daemon --once`), one at
       a time in byte order of filename, each only once `.decree/inbox/` is empty, and records each in
       that machine's `state/order.git.txt` with its hash. An order file says how things should be:
-      editing it runs it again, so write it to be safe to re-run. A failed one stops the files after
-      it until it passes.
+      editing it runs it again, so write it to be safe to re-run. Each runs as a top-level run of its
+      own; a failed one stops the files after it until its run, retried, passes.
     - **Name order files so they keep their order.** `100-` sorts before `99-`: pad the number to
       the width the project will need (`001-`), and when a project outgrows it, continue with a
       letter prefix (`A01-`, then `B01-`), because letters sort after digits.
@@ -313,9 +313,9 @@ scripts:
     | `decree install` after an upgrade | Takes the new decree's copy of every official plugin, `decree_skill` included; the next daemon start rewrites this skill, keeping other files in the skill folder. |
     | `decree` | Print a synopsis of the quick start and run nothing; run the queue with `decree daemon --once`. |
     | `decree upgrade [--yes] [--format json]` | Print how to upgrade decree (the install line, pinned with `\| sh -s -- <tag>`, and `cargo install --git … --force` for a cargo copy) and what to run in each project after, then ask y/N before running the install line, and then before running `decree install` in this project; `--yes` runs both without asking. After an upgrade, run `decree install` in each project: it writes the new schemas and installs the plugins. An agent never answers `y` for a person. |
-    | `decree emit [--machine <m>] [--param k=v]...` | Queue a message from stdin: a body for machine `m`, or a whole message whose frontmatter the flags override (`decree emit < <file>` runs a message again). Prints the new id. |
+    | `decree emit [--machine <m>] [--param k=v]... [--idempotency-key <key>]` | Queue a message from stdin: a body for machine `m`, or a whole message whose frontmatter the flags override (`decree emit < <file>` runs a message again). Prints the new id; with a key a message took in the last 24 hours, queues nothing and prints that message's id (exit 0), so a retry queues once. Exits 75 when `m`'s `queue` is full (nothing queued; send it again later), 1 when the message is invalid. |
     | `decree daemon --once [--quiet] [--machine <m> \| --exclude-machine <m>]` | Start (firing `@reboot` cron files, so `decree_order` runs the order files), run everything queued: replies, pending runs, the inbox (FIFO), printing each run's output, then exit. `--quiet` for cron and CI. `--machine` runs only those machines, `--exclude-machine` all but those (repeatable, comma-separated; or `DECREE_MACHINES`, `DECREE_EXCLUDE_MACHINES`), so several processes can share one folder. |
-    | `decree retry <id> [--state <s>]` | Make a failed or interrupted run pending again; a running `decree daemon`, or the next `decree daemon --once`, continues it. The failure message prints the exact command. |
+    | `decree retry <id> [--state <s>]` | Make a failed or interrupted run pending again; a running `decree daemon`, or the next `decree daemon --once`, continues it. The failure message prints the exact command. Retrying a child run also redrives each parent that ended because of it (took its result straight to a final state): the parent waits on the child again and takes its new result; it prints `run <parent> waits again in ...` for each. A parent that went on to another state is left alone. |
     | `decree daemon [--interval <duration>] [--machine <m> \| --exclude-machine <m>]` | The same, in a loop, with scheduled cron, every `2s` by default; `--machine` and `--exclude-machine` as for `--once`. |
     | `decree status [<id>] [--cron] [--all] [--format json]` | Starts with `Attention:` (the files in `.decree/attention/`, those that hold first), then runs by status (`--all`: every run), and active runs in projects below; one run's events; `--cron`: cron files and when each fires next (`daemon start` for `@reboot`). |
     | `decree tail [<id>]` | Follow each run's output as it comes, or one run's until it stops. |
@@ -513,6 +513,7 @@ scripts:
     | Root | `state_files` | `name: description`: what the machine keeps between runs in `.decree/machines/<machine>/state/` (`$DECREE_STATE_DIR`). A name is a file or folder directly in that folder, `^[A-Za-z0-9][A-Za-z0-9._-]*$`; a description says what it is and which states read or write it (V14). `decree check` warns about undeclared files there. |
     | Root | `concurrency` | How many runs of this machine may execute at once, across processes (default 1). Machines run beside each other; a waiting run holds no slot (V14). |
     | Root | `concurrency_group` | Machines naming one group share its slots, such as those editing one work tree (`worktree`: `decree_develop`, `decree_qa`, `decree_infra`); each gives the same `concurrency` (V14); no chain of invokes may lead from a group back to it (V20). |
+    | Root | `queue` | How many of this machine's messages may wait in `inbox/`, unclaimed (default: no bound; V22). A `decree emit` into a full queue queues nothing and exits 75 (try again later), and a cron file firing into it is skipped; a reply is never refused, and claimed runs do not count. |
     | Root | `env_file` | `.env.<name>`: a gitignored dotenv file in `.decree/` whose variables this machine's scripts get, over `.decree/.env` and the process environment; no other machine's scripts see them (V14). |
     | Root | `onentry`, `onexit` | Scripts run once when the run starts, and once after a root final state is entered. |
     | Root | `initial`, `states` | Required. `initial` is a direct child. |
@@ -762,7 +763,7 @@ scripts:
 
     ## Validation
 
-    `decree check` runs rules V1–V21 (names, targets, `failed` exists, reachability, every script
+    `decree check` runs rules V1–V22 (names, targets, `failed` exists, reachability, every script
     name resolves, decision states cover their events, options have descriptions, `emits` and
     `router` name real machines, no invoke cycles, nothing outside the SCXML subset) and M2–M3 (every
     inbox message and cron file parses and names a machine with valid `params`)
@@ -798,7 +799,7 @@ scripts:
     | `id` | decree only | `YYYYMMDDTHHMMSS.ffffffZ-xxxxxx`, UTC to the microsecond, so ids sort in the order messages arrived. Names the queued file and the run folder. |
     | `state` | decree only | Mirror of the run's current state, in `runs/<id>/message.md`. Never set it. |
     | `parent`, `depth` | `decree emit`, decree | The run that emitted this message (or invoked this child run), and the chain depth. |
-    | `trigger` | decree only | `cron`, `emit`, `inbox` or `invoke` (a child run, as an order file's run is). |
+    | `trigger` | decree only | `cron`, `emit` (as an order file's run is), `inbox` or `invoke` (a child run). |
     | `arrived_as` | decree only | The name a file written into `inbox/` had before it got its id. |
     | `traceparent`, `tracestate` | decree, `decree emit`, any tool | W3C Trace Context: the run joins this trace, under this span. An invalid `traceparent` is ignored and the run starts a new trace. |
     | `to`, `event` | `decree reply`, any tool | Only in a reply to a waiting run (below). |
@@ -817,14 +818,19 @@ scripts:
       that outgrows the width continues with a letter prefix (`A01-`, then `B01-`), because letters
       sort after digits.
     - **The folder's machine.** An order file runs on its folder's machine unless it names another
-      in `machine:`. It runs as a child run of the `decree_order` run, with `order: <machine>/<file>` added.
+      in `machine:`. `decree_order` queues it with `decree emit` as a top-level run of its own (no
+      `parent`), with `order: <machine>/<file>` added, and waits for it.
     - **Once, and again when it changes.** Each file that finishes in any state but `failed` is
       recorded, `<file> <sha256>`, in its machine's `state/order.git.txt` (committed). A recorded file
       does not run again; an edited one does, so write each to be safe to re-run: declare how things
       should be, not a step to repeat.
     - **Strict order.** A file starts only once `inbox/` is empty, so the follow-ups the file before
       it emitted run first; a failed follow-up has left `inbox/`, so it holds nothing back. A file
-      whose run fails stops the files after it; the next start runs it again.
+      whose run fails (or is interrupted, cancelled, waits for a person, or is held) stops the
+      files after it: the `decree_order` run ends `done` with one line naming that run and
+      `decree retry <id>`, and leaves no attention file, since the run has its own. Each start
+      looks at that same run again: retry it, and the next start records it and goes on; an
+      edited file is queued afresh.
     - **Committing.** The official `commit` script records the file in `order.git.txt` before it
       commits, so `done: { final: true, onentry: [commit] }` commits the work and the record together.
       decree never runs git itself.
@@ -1060,8 +1066,9 @@ scripts:
     | `pending` | A reply arrived, or a `retry` transition was written. | `decree daemon --once` continues it. |
     | `interrupted` | Stopped by a signal or crash. | Fix the cause, then `decree retry <id>`, as its file in `.decree/attention/` says, or `decree cancel <id>` to drop it. decree never continues it on its own. |
 
-    A failed order file stops the order files after it: the `decree_order` run fails, and the next start
-    runs that file again. `decree daemon --once` exits 1 when a run failed in its pass, naming
+    A failed order file stops the order files after it: its run has the attention file, the
+    `decree_order` run ends `done` naming it, and once `decree retry <id>` finishes it the next
+    start goes on. `decree daemon --once` exits 1 when a run failed in its pass, naming
     `decree retry <id>` for each.
 
     ## Attention

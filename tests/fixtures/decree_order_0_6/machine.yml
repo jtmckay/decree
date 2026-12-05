@@ -1,0 +1,52 @@
+name: decree_order
+description: At daemon start, run each machine's order/ files one at a time in file-name order, once each, and again when a file changes.
+state_files:
+  running: The id of the order run working now, so a second one ends with `other`. idle writes it.
+initial: settle
+states:
+  settle:
+    description: The next file starts only once everything before it has been processed, its follow-ups included, as an empty inbox and no other run executing or pending show.
+    invoke: idle
+    transitions:
+      idle: next
+      busy: pause
+      other: done
+  pause:
+    description: A timer while the daemon works through the inbox, 1s at first and doubling to 30s while it stays busy (idle writes order.deadline), so a quick follow-up goes on soon and a long run costs a look every 30s, at the cost of the next file starting up to 30s after the daemon goes idle; nothing answers it.
+    invoke:
+      reply:
+        question: Nothing to answer; order waits for the inbox to empty.
+        notify: wait
+        timeout_at: order.deadline
+        attention: false
+    transitions:
+      ready:
+        target: settle
+        description: Never sent; the timer ends the wait.
+      again:
+        target: settle
+        description: Never sent; the timer ends the wait.
+      error: settle
+  next:
+    description: Find the first file that has not run, or changed since it ran, and write it to next.md.
+    invoke: next
+    transitions:
+      found: run
+      none: done
+  run:
+    description: Run that file's message as a child run, and wait for it.
+    invoke:
+      machine:
+        message: next.md
+    transitions:
+      done: record
+      error: failed
+  record:
+    description: Record the file and its hash in its machine's state/order.git.txt.
+    invoke: record
+    transitions:
+      done: settle
+  done:
+    final: true
+  failed:
+    final: true

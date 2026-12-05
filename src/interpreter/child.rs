@@ -208,7 +208,7 @@ impl Interpreter<'_> {
         // run's changes in a shared work tree) keeps it from starting: no child starts on
         // them, and this run takes `error`.
         let key = slot_of(ctx, name).0;
-        if let Some(entries) = crate::attention::holds(ctx, false)?.keys.get(&key) {
+        if let Some(entries) = crate::attention::holds(ctx)?.keys.get(&key) {
             let files: Vec<String> = entries.iter().map(crate::attention::Entry::path).collect();
             return Ok(Err(format!(
                 "{} is held by {}",

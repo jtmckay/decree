@@ -1,4 +1,4 @@
-//! `decree check` for each validation rule of docs/reference/machines.md (Validation), V1–V21
+//! `decree check` for each validation rule of docs/reference/machines.md (Validation), V1–V22
 //! and M2–M3, as a table. Each case is a rule, a name, the files of `.decree/` inline, and the
 //! exact stdout of `decree check` (or `PASSES`: exit 0 and no output). The helper writes the
 //! case into a temp project and adds a stub executable for every script the machines
@@ -1469,6 +1469,71 @@ states:
         scripts: &[],
         expected: "machines/m/machine.yml: work: events `done` and `done.state.work` overlap: `done` also matches `done.state.work`, so at most one transition per state may match an event (V21)\n",
     },
+    // V22
+    Case {
+        rule: "V22",
+        name: "a queue of 2",
+        files: &[(
+            "machines/m/machine.yml",
+            "\
+name: m
+description: Two messages may wait.
+queue: 2
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+",
+        )],
+        scripts: &[],
+        expected: PASSES,
+    },
+    Case {
+        rule: "V22",
+        name: "a queue of 0",
+        files: &[(
+            "machines/m/machine.yml",
+            "\
+name: m
+description: No message may wait.
+queue: 0
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+",
+        )],
+        scripts: &[],
+        expected: "machines/m/machine.yml: line 3: queue 0 is not a whole number of at least 1 (V22)\n",
+    },
+    Case {
+        rule: "V22",
+        name: "a queue that is not a number",
+        files: &[(
+            "machines/m/machine.yml",
+            "\
+name: m
+description: A word for a bound.
+concurrency: 2
+queue: two
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+",
+        )],
+        scripts: &[],
+        expected: "machines/m/machine.yml: line 4: queue two is not a whole number of at least 1 (V22)\n",
+    },
     // M2
     Case {
         rule: "M2",
@@ -2104,9 +2169,9 @@ fn run_rule(rule: &str) {
     }
 }
 
-const RULES: [&str; 27] = [
+const RULES: [&str; 28] = [
     "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10", "V11", "V12", "V13", "V14", "V15",
-    "V16", "V17", "V18", "V19", "V20", "V21", "M2", "M3", "E1", "P1", "P2", "P3",
+    "V16", "V17", "V18", "V19", "V20", "V21", "V22", "M2", "M3", "E1", "P1", "P2", "P3",
 ];
 
 #[test]
@@ -2152,6 +2217,7 @@ rule_tests! {
     v19_scxml => "V19",
     v20_cycles => "V20",
     v21_overlapping_events => "V21",
+    v22_queue => "V22",
     m2_inbox => "M2",
     m3_cron => "M3",
     p1_plugin_schema => "P1",

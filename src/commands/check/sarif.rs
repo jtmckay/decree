@@ -21,7 +21,7 @@ const HELP_URI: &str =
 
 /// Every rule of docs/reference/machines.md (Validation) with its check, as the table
 /// states it (a test holds the two equal).
-pub(crate) const RULES: [(&str, &str); 27] = [
+pub(crate) const RULES: [(&str, &str); 28] = [
     (
         "V1",
         "`name` equals the file stem and matches `^[a-z][a-z0-9_]*$`.",
@@ -107,8 +107,12 @@ pub(crate) const RULES: [(&str, &str); 27] = [
         "Within one state, no transition's event equals another's followed by `.` and more (`done` and `done.state.work`), so at most one of a state's transitions matches any event.",
     ),
     (
+        "V22",
+        "`queue` is a whole number of at least 1.",
+    ),
+    (
         "M2",
-        "Every `inbox/*.md` parses, names a known machine in `machine:` (or is a reply, with `to:`), and has valid `params` for that machine's `data`.",
+        "Every `inbox/*.md` parses, names a known machine in `machine:` (or is a reply, with `to:`), and has valid `params` for that machine's `data`, and an `idempotency_key`, if it has one, of 1 to 255 printable ASCII characters ([Retries](messages.md#retries)).",
     ),
     (
         "M3",

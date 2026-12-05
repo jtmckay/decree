@@ -316,6 +316,8 @@ decree never continues a run that was stopped by a signal or a crash: the run is
   inbox/                          # queued messages
   runs/<id>/                      # one folder per run: message.md, events.jsonl, traces.jsonl, logs
   attention/<id>.md               # what needs a person, with the command that continues it
+  open/<id>                        # empty: a run not yet finished, what a daemon pass reads; safe to delete; the folder ignores itself
+  keys/<sha256>                    # an idempotency key a message was queued with, kept 24 hours; the folder ignores itself
   schema/v1/                      # written by init and decree install; not committed
 ```
 

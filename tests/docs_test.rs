@@ -625,3 +625,33 @@ fn lib_is_gone_from_the_repository_and_the_docs() {
         found.join("\n")
     );
 }
+
+/// AC (B06): the filesystem notice's link resolves, and "Where decree runs" gives the
+/// local-disk layout, the backup advice and containers sharing a volume.
+#[test]
+fn where_decree_runs_answers_the_filesystem_notice() {
+    let source = std::fs::read_to_string(repo().join("src/filesystem.rs")).unwrap();
+    let link = "docs/reference/cli.md#where-decree-runs";
+    assert!(source.contains(link), "the notice links {link}");
+    let cli = std::fs::read_to_string(repo().join("docs/reference/cli.md")).unwrap();
+    assert!(anchors(&cli).contains("where-decree-runs"));
+    let start = cli.find("\n## Where decree runs\n").unwrap();
+    let section = &cli[start + 1..];
+    let section = &section[..section[1..].find("\n## ").map_or(section.len(), |i| i + 1)];
+    for needle in [
+        "Keep `.decree/` on a local disk",
+        "rsync",
+        "restic",
+        "snapshot",
+        "Never run a second daemon against the copy",
+        "bind mount or a volume",
+        "the socket works across them",
+        "Several hosts each need their own project folder",
+        "locks across hosts are not guaranteed there",
+    ] {
+        assert!(
+            section.contains(needle),
+            "Where decree runs lacks {needle:?}"
+        );
+    }
+}

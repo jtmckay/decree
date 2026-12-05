@@ -1,4 +1,4 @@
-//! `decree check`: validate machines (V1–V21), queued messages and cron files (M2, M3) and the `.env`
+//! `decree check`: validate machines (V1–V22), queued messages and cron files (M2, M3) and the `.env`
 //! files (E1) before anything runs (docs/reference/machines.md, Validation). Prints one line per error:
 //! `<path relative to .decree/>: <state path or line>: <message>`. Warns, on stderr and
 //! without failing, when a graph (`machines/<name>/graph.md`, `system.md`) differs from what `decree graph` would write, or
@@ -820,7 +820,16 @@ pub(crate) fn max_depth(project: &Project) -> Result<u32, DecreeError> {
     }
 }
 
-/// A project's machines, loaded and checked against V1–V21: where `check` and
+/// Every machine file's text under `decree_dir`, by machine id: what `Project::sources`
+/// holds, read again to see whether a machine changed.
+pub(crate) fn read_sources(decree_dir: &Path) -> Result<BTreeMap<String, String>, DecreeError> {
+    machine::machine_paths(decree_dir)?
+        .into_iter()
+        .map(|(id, path)| Ok((id, std::fs::read_to_string(&path)?)))
+        .collect()
+}
+
+/// A project's machines, loaded and checked against V1–V22: where `check` and
 /// `process` start.
 pub(crate) struct Project {
     pub(crate) decree_dir: PathBuf,

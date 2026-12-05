@@ -59,6 +59,11 @@ pub enum Command {
         #[arg(long = "param", value_name = "NAME=VALUE")]
         params: Vec<String>,
 
+        /// Names this request: a retry with the same key within 24 hours queues nothing and
+        /// prints the first message's id; overrides the frontmatter's `idempotency_key`
+        #[arg(long, value_name = "KEY")]
+        idempotency_key: Option<String>,
+
         /// Output format
         #[arg(long, value_enum, default_value_t)]
         format: Format,

@@ -41,6 +41,8 @@ pub fn timestamp(t: chrono::DateTime<Utc>) -> String {
 pub struct EventLog {
     file: File,
     run_dir: PathBuf,
+    /// The project's `.decree/`, whose `open/.cursor` holds the stream's mark.
+    decree_dir: PathBuf,
     next_seq: u64,
     run_id: String,
     machine: String,
@@ -71,6 +73,11 @@ impl EventLog {
         Ok(EventLog {
             file,
             run_dir: run_dir.to_path_buf(),
+            decree_dir: run_dir
+                .parent()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             next_seq: lines.len() as u64 + 1,
             run_id: run_id.to_string(),
             machine: machine.to_string(),
@@ -123,17 +130,25 @@ impl EventLog {
         let mut event = Map::new();
         event.insert("v".into(), json!(EVENTS_VERSION));
         event.insert("seq".into(), json!(seq));
-        event.insert("ts".into(), json!(timestamp(Utc::now())));
         event.insert("type".into(), json!(kind));
         event.insert("run_id".into(), json!(self.run_id));
         event.insert("machine".into(), json!(self.machine));
         event.insert("trigger".into(), json!(self.trigger));
         event.insert("trace_id".into(), json!(self.trace.trace_id));
         event.extend(fields);
+        // The time last, immediately before the write: the later of the clock and the event
+        // stream's mark, so no event written after a cursor was issued is stamped before it
+        // (`stream::stamp`). Nothing between it and the write waits on anything.
+        event.insert(
+            "ts".into(),
+            json!(timestamp(crate::stream::stamp(&self.decree_dir))),
+        );
         let mut line = serde_json::to_vec(&event).map_err(io::Error::other)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
         self.next_seq += 1;
+        // The daemon's event stream sends the line to its subscribers (`stream`).
+        crate::stream::appended(&self.run_dir);
         if let Some(span) = self.trace.span_of(&event) {
             trace::append_span(&self.run_dir, &span)?;
         }
@@ -326,17 +341,30 @@ fn parse_ts(ts: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-/// Every event in `runs/<id>/events.jsonl`, in order. A missing file holds no events.
+/// Every event in `runs/<id>/events.jsonl`, in order. A missing file holds no events, and a
+/// last line still being written is none yet (`parse_line`).
 pub fn read_events(run_dir: &Path) -> io::Result<Vec<Event>> {
-    let text = match fs::read_to_string(run_dir.join(EVENTS_FILE)) {
-        Ok(text) => text,
+    let bytes = match fs::read(run_dir.join(EVENTS_FILE)) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    text.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| parse_event(line.as_bytes()))
-        .collect()
+    // `whole` ends with the last `\n`; `rest` is the line after it, if any.
+    let (whole, rest) = match bytes.iter().rposition(|&b| b == b'\n') {
+        Some(newline) => bytes.split_at(newline + 1),
+        None => (&[][..], &bytes[..]),
+    };
+    let mut events = whole
+        .split(|&b| b == b'\n')
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| !line.is_empty())
+        .map(parse_event)
+        .collect::<io::Result<Vec<_>>>()?;
+    let rest = rest.trim_ascii();
+    if !rest.is_empty() {
+        events.extend(parse_line(rest, false)?);
+    }
+    Ok(events)
 }
 
 /// How many bytes `last_event` reads at a time, from the end.
@@ -344,7 +372,8 @@ const BLOCK: u64 = 4096;
 
 /// The last event in `runs/<id>/events.jsonl`, read backwards from the end of the file a
 /// block at a time until a whole line is found, so a long log costs one small read. A
-/// missing or empty file holds none.
+/// missing or empty file holds none; a last line still being written is skipped
+/// (`parse_line`).
 pub fn last_event(run_dir: &Path) -> io::Result<Option<Event>> {
     let file = match File::open(run_dir.join(EVENTS_FILE)) {
         Ok(file) => file,
@@ -357,10 +386,21 @@ pub fn last_event(run_dir: &Path) -> io::Result<Option<Event>> {
     loop {
         // The last line with anything but whitespace in it, once its start is read.
         if let Some(end) = tail.iter().rposition(|b| !b.is_ascii_whitespace()) {
-            match tail[..end].iter().rposition(|&b| b == b'\n') {
-                Some(newline) => return parse_event(&tail[newline + 1..=end]).map(Some),
-                None if start == 0 => return parse_event(&tail[..=end]).map(Some),
-                None => {}
+            let line_start = match tail[..end].iter().rposition(|&b| b == b'\n') {
+                Some(newline) => Some(newline + 1),
+                None if start == 0 => Some(0),
+                None => None,
+            };
+            if let Some(line_start) = line_start {
+                let terminated = tail[end..].contains(&b'\n');
+                match parse_line(&tail[line_start..=end], terminated)? {
+                    Some(event) => return Ok(Some(event)),
+                    // Still being written: the last event is the line before it.
+                    None => {
+                        tail.truncate(line_start);
+                        continue;
+                    }
+                }
             }
         } else if start == 0 {
             return Ok(None);
@@ -371,6 +411,47 @@ pub fn last_event(run_dir: &Path) -> io::Result<Option<Event>> {
         block.extend_from_slice(&tail);
         tail = block;
         start = from;
+    }
+}
+
+/// The first event in `runs/<id>/events.jsonl`: its first line with anything but whitespace
+/// in it, read a block at a time from the start, so a long log costs one small read. A
+/// missing or empty file holds none, nor does one whose only line is still being written.
+pub fn first_event(run_dir: &Path) -> io::Result<Option<Event>> {
+    let file = match File::open(run_dir.join(EVENTS_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let mut head: Vec<u8> = Vec::new();
+    loop {
+        // The first line with anything but whitespace in it, once its end is read.
+        let read = head.len() as u64;
+        if let Some(start) = head.iter().position(|b| !b.is_ascii_whitespace()) {
+            match head[start..].iter().position(|&b| b == b'\n') {
+                Some(newline) => return parse_event(&head[start..start + newline]).map(Some),
+                None if read == len => return parse_line(&head[start..], false),
+                None => {}
+            }
+        } else if read == len {
+            return Ok(None);
+        }
+        let mut block = vec![0; BLOCK.min(len - read) as usize];
+        file.read_exact_at(&mut block, read)?;
+        head.extend_from_slice(&block);
+    }
+}
+
+/// One line of `events.jsonl`, `terminated` if its `\n` is on disk. `EventLog::append`
+/// writes a line and its `\n` in one write, but a reader of a run that is writing can see a
+/// prefix of it: a last line without its `\n` that is not yet a JSON object is still being
+/// written, and is no event yet. A whole line that is not one is an error.
+fn parse_line(line: &[u8], terminated: bool) -> io::Result<Option<Event>> {
+    match parse_event(line) {
+        Ok(event) => Ok(Some(event)),
+        Err(_) if !terminated => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -543,6 +624,60 @@ mod tests {
         assert_eq!(last_of(b"\n \n").unwrap(), None);
         let dir = TempDir::new().unwrap();
         assert_eq!(last_event(dir.path()).unwrap(), None);
+    }
+
+    /// `first_event` of an `events.jsonl` holding `text`.
+    fn first_of(text: &[u8]) -> io::Result<Option<Event>> {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(EVENTS_FILE), text).unwrap();
+        first_event(dir.path())
+    }
+
+    #[test]
+    fn test_first_event_reads_only_the_first_line() {
+        assert_eq!(seq(first_of(b"{\"seq\":1}\nnot json\n").unwrap()), Some(1));
+        assert_eq!(seq(first_of(b"\n  \n{\"seq\":2}\r\n").unwrap()), Some(2));
+        assert_eq!(seq(first_of(b"{\"seq\":3}").unwrap()), Some(3));
+        let long = "x".repeat(3 * BLOCK as usize);
+        let text = format!("{{\"seq\":1,\"log\":\"{long}\"}}\n{{\"seq\":2}}\n");
+        assert_eq!(seq(first_of(text.as_bytes()).unwrap()), Some(1));
+        assert_eq!(first_of(b"").unwrap(), None);
+        assert_eq!(first_of(b" \n\n").unwrap(), None);
+        let err = first_of(b"not json\n{\"seq\":2}\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let dir = TempDir::new().unwrap();
+        assert_eq!(first_event(dir.path()).unwrap(), None);
+    }
+
+    /// A writer appends `line + "\n"` in one `write_all`, but a reader of another run's log
+    /// can see a prefix of it: a torn last line, cut anywhere, even inside a UTF-8 character.
+    #[test]
+    fn test_readers_ignore_a_torn_last_line() {
+        let whole = "{\"seq\":1,\"log\":\"caf\u{e9}\"}\n";
+        let torn_line = "{\"seq\":2,\"log\":\"na\u{ef}ve\"}";
+        for cut in 1..torn_line.len() {
+            let mut text = whole.as_bytes().to_vec();
+            text.extend_from_slice(&torn_line.as_bytes()[..cut]);
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join(EVENTS_FILE), &text).unwrap();
+            let events = read_events(dir.path()).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
+            assert_eq!(events.len(), 1, "cut {cut}");
+            assert_eq!(seq(last_event(dir.path()).unwrap()), Some(1), "cut {cut}");
+            assert_eq!(seq(first_event(dir.path()).unwrap()), Some(1), "cut {cut}");
+            // The torn line is the only one: the run has no events yet.
+            let only = &torn_line.as_bytes()[..cut];
+            fs::write(dir.path().join(EVENTS_FILE), only).unwrap();
+            assert!(read_events(dir.path()).unwrap().is_empty(), "cut {cut}");
+            assert_eq!(last_event(dir.path()).unwrap(), None, "cut {cut}");
+            assert_eq!(first_event(dir.path()).unwrap(), None, "cut {cut}");
+        }
+        // A last line longer than a block, torn.
+        let long = "x".repeat(3 * BLOCK as usize);
+        let text = format!("{{\"seq\":1}}\n{{\"seq\":2,\"log\":\"{long}");
+        assert_eq!(seq(last_of(text.as_bytes()).unwrap()), Some(1));
+        // A whole line that is not an event is still an error, even before a torn one.
+        let err = last_of(b"{\"seq\":1}\nnot json\n{\"seq\":3").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
