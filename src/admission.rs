@@ -147,36 +147,6 @@ fn lock(decree_dir: &Path, machine: &str) -> Result<File, MessageError> {
     flock(&dir.join(format!("{machine}.lock")))
 }
 
-/// Delete each `inbox/.<machine>.queue.lock` an earlier build left, which kept its queue
-/// locks in `inbox/`: the daemon does this at start, so `inbox/` holds only messages.
-/// Returns how many it deleted. A file gone already is not an error.
-pub fn remove_inbox_locks(decree_dir: &Path) -> Result<usize, MessageError> {
-    let inbox = decree_dir.join(INBOX_DIR);
-    let entries = match std::fs::read_dir(&inbox) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(io_err(&inbox)(e)),
-    };
-    let mut removed = 0;
-    for entry in entries {
-        let entry = entry.map_err(io_err(&inbox))?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !(name.starts_with('.') && name.ends_with(".queue.lock")) {
-            continue;
-        }
-        let path = entry.path();
-        match std::fs::remove_file(&path) {
-            Ok(()) => removed += 1,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_err(&path)(e)),
-        }
-    }
-    Ok(removed)
-}
-
 /// An exclusive `flock` on the file at `path`, created if missing, waiting for it. Dropping
 /// the file frees it, as does the process ending.
 pub(crate) fn flock(path: &Path) -> Result<File, MessageError> {
@@ -334,25 +304,6 @@ mod tests {
             }
         }
         assert_eq!(inbox_len(tmp.path()), 1);
-    }
-
-    #[test]
-    fn inbox_locks_an_earlier_build_left_are_removed_and_messages_kept() {
-        let tmp = TempDir::new().unwrap();
-        assert_eq!(remove_inbox_locks(tmp.path()).unwrap(), 0);
-        let inbox = tmp.path().join(INBOX_DIR);
-        std::fs::create_dir_all(&inbox).unwrap();
-        std::fs::write(inbox.join(".m.queue.lock"), "").unwrap();
-        std::fs::write(inbox.join(".other-m.queue.lock"), "").unwrap();
-        std::fs::write(inbox.join("a.md"), "---\nmachine: m\n---\n").unwrap();
-        std::fs::write(inbox.join(".a.md.tmp"), "").unwrap();
-        assert_eq!(remove_inbox_locks(tmp.path()).unwrap(), 2);
-        let mut left: Vec<_> = std::fs::read_dir(&inbox)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        left.sort();
-        assert_eq!(left, [".a.md.tmp", "a.md"]);
     }
 
     #[test]

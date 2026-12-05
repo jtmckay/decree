@@ -307,9 +307,9 @@ fn all_names(dir: &std::path::Path) -> Vec<String> {
 }
 
 /// The queue lock is `.decree/cache/queues/<machine>.lock`, never in `inbox/`, which holds
-/// only messages; a lock an earlier build left in `inbox/` is deleted at daemon start.
+/// only messages.
 #[test]
-fn the_queue_lock_lives_in_cache_and_the_daemon_deletes_one_left_in_inbox() {
+fn the_queue_lock_lives_in_cache_never_in_inbox() {
     let p = Project::new(2);
     assert!(p.emit("gate").status.success());
     assert!(p.decree().join("cache/queues/gate.lock").is_file());
@@ -317,11 +317,9 @@ fn the_queue_lock_lives_in_cache_and_the_daemon_deletes_one_left_in_inbox() {
     assert_eq!(inbox.len(), 1, "{inbox:?}");
     assert!(inbox[0].ends_with(".md") && !inbox[0].starts_with('.'));
 
-    common::write_file(&p.decree().join("inbox/.gate.queue.lock"), "");
-    common::write_file(&p.decree().join("inbox/.gone.queue.lock"), "");
     let out = p.daemon_once();
     assert!(out.status.success(), "{}", stderr(&out));
-    // The message was claimed; the two stale locks are gone with it.
+    // The message was claimed, and nothing of decree's is left in `inbox/`.
     assert_eq!(all_names(&p.decree().join("inbox")), Vec::<String>::new());
     assert_eq!(p.runs().len(), 1);
 }
