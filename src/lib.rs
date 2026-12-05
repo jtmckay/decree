@@ -22,6 +22,7 @@ pub(crate) mod reply;
 pub(crate) mod runtime;
 pub(crate) mod slots;
 pub(crate) mod socket;
+pub(crate) mod stream;
 pub(crate) mod trace;
 
 use clap::Parser;

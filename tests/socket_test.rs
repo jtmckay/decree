@@ -2,8 +2,8 @@
 //! object per line. A message queued over it, or by `decree emit` (which sends `wake`), starts
 //! its run at once, not at the next poll; `reply` continues a waiting run; refusals carry the
 //! spec's codes and decree's `-32001`; one daemon owns the socket and a stale one is replaced.
-//! Every result, and every `credits` notification, is validated against
-//! `schema/v1/openrpc.json`. Each daemon polls every hour, so a run that starts within a
+//! Every result, and every `credits`, `event` and `events.overflow` notification, is validated
+//! against `schema/v1/openrpc.json` (an `event`'s `event` against `events.schema.json`). Each daemon polls every hour, so a run that starts within a
 //! second was woken, and a notification within a second was sent by the credits monitor.
 
 use serde_json::{json, Value};
@@ -19,6 +19,8 @@ use tempfile::TempDir;
 
 mod common;
 use common::write_script;
+#[path = "common/schema.rs"]
+mod schema;
 
 /// Asks a person, then finishes; a typed `n`, and at most `QUEUE` of its messages wait.
 const GATE: &str = "\
@@ -142,6 +144,35 @@ impl Project {
             .lines()
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect()
+    }
+
+    /// `(run, seq)` of every event of every run on disk.
+    fn all_events(&self) -> std::collections::BTreeSet<(String, u64)> {
+        let mut all = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(self.decree().join("runs")).unwrap() {
+            let id = entry.unwrap().file_name().into_string().unwrap();
+            for event in self.events(&id) {
+                all.insert((id.clone(), event["seq"].as_u64().unwrap()));
+            }
+        }
+        all
+    }
+
+    /// The runs whose `message.md` names `parent`.
+    fn children(&self, parent: &str) -> Vec<String> {
+        fs::read_dir(self.decree().join("runs"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|id| {
+                fs::read_to_string(self.decree().join("runs").join(id).join("message.md"))
+                    .is_ok_and(|m| m.contains(&format!("parent: {parent}\n")))
+            })
+            .collect()
+    }
+
+    /// Whether run `id`'s last event is `type`.
+    fn last_is(&self, id: &str, kind: &str) -> bool {
+        self.events(id).last().is_some_and(|e| e["type"] == kind)
     }
 
     /// Start `decree daemon` with `args`; returns once it printed its first two lines.
@@ -295,6 +326,52 @@ impl Client {
         }
     }
 
+    /// The next line within `limit`, a notification (no `id`); `None` if none came.
+    fn notification(&mut self, limit: Duration) -> Option<Value> {
+        self.reader.get_ref().set_read_timeout(Some(limit)).unwrap();
+        let mut back = String::new();
+        let read = self.reader.read_line(&mut back);
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        match read {
+            Ok(n) if n > 0 => {}
+            _ => {
+                assert!(back.is_empty(), "a partial line: {back:?}");
+                return None;
+            }
+        }
+        let notification: Value = serde_json::from_str(&back).unwrap();
+        assert_eq!(notification["jsonrpc"], "2.0", "{notification}");
+        assert!(notification.get("id").is_none(), "{notification}");
+        let method = notification["method"].as_str().unwrap();
+        assert_valid_notification(method, &notification["params"]);
+        Some(notification)
+    }
+
+    /// `events.subscribe` with `params`; its result, validated.
+    fn subscribe(&mut self, params: Value) -> Value {
+        self.ok("events.subscribe", params)
+    }
+
+    /// Read `event` notifications, each within `limit` of the one before, until `done` holds
+    /// of all read so far; their params, each stamped with when it was read. Panics on an
+    /// `events.overflow`, or if none comes within `limit`.
+    fn events_until(&mut self, limit: Duration, done: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+        let mut events = Vec::new();
+        while !done(&events) {
+            let notification = self
+                .notification(limit)
+                .unwrap_or_else(|| panic!("no event within {limit:?}; had {events:#?}"));
+            assert_eq!(notification["method"], "event", "{notification}");
+            let mut params = notification["params"].clone();
+            params["read_at"] = json!(now_ms());
+            events.push(params);
+        }
+        events
+    }
+
     /// `call`, which must fail with `code`; its error.
     fn refused(&mut self, method: &str, params: Value, code: i64) -> Value {
         let response = self.call(method, params);
@@ -328,12 +405,15 @@ fn method<'a>(doc: &'a Value, name: &str) -> &'a Value {
 }
 
 /// `schema` with each `$ref` into the OpenRPC document (`#/components/schemas/...`)
-/// replaced by what it points at, so it validates on its own.
+/// replaced by what it points at, so it validates on its own; a `$ref` to another of decree's
+/// schemas (`events.schema.json`) is kept, and resolved offline by `schema::validator`.
 fn inline(doc: &Value, schema: &Value) -> Value {
     match schema {
         Value::Object(map) => match map.get("$ref").and_then(Value::as_str) {
-            Some(pointer) => inline(doc, doc.pointer(pointer.trim_start_matches('#')).unwrap()),
-            None => Value::Object(
+            Some(pointer) if pointer.starts_with('#') => {
+                inline(doc, doc.pointer(pointer.trim_start_matches('#')).unwrap())
+            }
+            _ => Value::Object(
                 map.iter()
                     .map(|(k, v)| (k.clone(), inline(doc, v)))
                     .collect(),
@@ -346,14 +426,8 @@ fn inline(doc: &Value, schema: &Value) -> Value {
 
 /// `value` is valid against `schema`, a schema in the OpenRPC document.
 fn assert_valid(what: &str, doc: &Value, schema: &Value, value: &Value) {
-    let validator = jsonschema::options()
-        .with_draft(jsonschema::Draft::Draft202012)
-        .build(&inline(doc, schema))
-        .unwrap();
-    let errors: Vec<String> = validator
-        .iter_errors(value)
-        .map(|e| e.to_string())
-        .collect();
+    let validator = schema::validator(&inline(doc, schema).to_string());
+    let errors = schema::errors(&validator, value);
     assert!(errors.is_empty(), "{what}: {value}: {errors:?}");
 }
 
@@ -367,6 +441,24 @@ fn assert_valid_result(name: &str, result: &Value) {
 /// `params` are valid against the by-name params of notification `name` (the document's
 /// `x-notifications`): each param's schema, the required ones present, no other.
 fn assert_valid_notification(name: &str, params: &Value) {
+    thread_local! {
+        /// Each notification's validator, built once per thread: a stream sends thousands.
+        static VALIDATORS: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<jsonschema::Validator>>> =
+            Default::default();
+    }
+    let validator = VALIDATORS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let validator = cache
+            .entry(name.to_string())
+            .or_insert_with(|| std::rc::Rc::new(notification_validator(name)));
+        std::rc::Rc::clone(validator)
+    });
+    let errors = schema::errors(&validator, params);
+    assert!(errors.is_empty(), "{name}: {params}: {errors:?}");
+}
+
+/// The validator of notification `name`'s by-name params.
+fn notification_validator(name: &str) -> jsonschema::Validator {
     let doc = openrpc();
     let notification = doc["x-notifications"]
         .as_array()
@@ -390,7 +482,7 @@ fn assert_valid_notification(name: &str, params: &Value) {
         "required": required,
         "additionalProperties": false,
     });
-    assert_valid(name, &doc, &schema, params);
+    schema::validator(&inline(&doc, &schema).to_string())
 }
 
 /// Method `name` documents error `code` (the spec's own codes need not be listed).
@@ -406,6 +498,38 @@ fn assert_documented_error(name: &str, code: i64) {
         .map(|e| resolve(&doc, e)["code"].as_i64().unwrap())
         .collect();
     assert!(codes.contains(&code), "{name} does not list {code}");
+}
+
+/// Now, in milliseconds since the epoch.
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// An event's `ts` in milliseconds since the epoch.
+fn ts_ms(event: &Value) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(event["ts"].as_str().unwrap())
+        .unwrap()
+        .timestamp_millis()
+}
+
+/// `(run, seq)` of each `event` notification's params.
+fn keys(events: &[Value]) -> std::collections::BTreeSet<(String, u64)> {
+    events
+        .iter()
+        .map(|e| {
+            (
+                e["run"].as_str().unwrap().to_string(),
+                e["event"]["seq"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Whether `events` hold run `id`'s `run_finished`.
+fn finished(events: &[Value], id: &str) -> bool {
+    events
+        .iter()
+        .any(|e| e["run"] == id && e["event"]["type"] == "run_finished")
 }
 
 /// Wait up to `limit` for `done`; whether it came.
@@ -954,4 +1078,355 @@ fn a_watcher_hears_a_reloaded_queue_and_machines_added_and_removed() {
     assert_eq!(params, json!({ "machines": {}, "removed": ["free"] }));
     // Nothing changed since: nothing is sent.
     assert!(watcher.credits(Duration::from_millis(500)).is_none());
+}
+
+/// Two script states, then `done`.
+const TWO: &str = "\
+name: two
+description: Works twice, then is done.
+initial: first
+states:
+  first:
+    invoke: work
+    transitions: { done: second }
+  second:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// Runs machine `b` as its child.
+const PARENT: &str = "\
+name: a
+description: Runs b as a child run.
+initial: call
+states:
+  call:
+    invoke:
+      machine: { name: b }
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// One script state.
+const CHILD: &str = "\
+name: b
+description: Works once.
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+/// Loops on a check `n` times without running a script: 2 events a loop. Each loop reads
+/// the run's log (`visits`), so a run is kept short and several run at once.
+const SPIN: &str = "\
+name: spin
+description: Loops on a check.
+concurrency: 8
+data:
+  n: { type: int, default: 100 }
+initial: more
+states:
+  more:
+    invoke:
+      check: { visits: more, less_than: { data: n } }
+    transitions: { 'true': more, 'false': done }
+  done: { final: true }
+  failed: { final: true }
+";
+
+const NOOP: &str = "#!/usr/bin/env bash\n";
+
+/// AC: a client subscribed without `after` receives every event of a run that goes through
+/// two states to a final one, in `seq` order, each within a second of its `ts`, ending with
+/// `run_finished`; and nothing written before it subscribed.
+#[test]
+fn a_subscriber_receives_every_event_of_a_run_in_order_as_it_is_written() {
+    let p = Project::new(5);
+    p.machine("two", TWO, NOOP);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+    // A run that finished before the subscribe is not sent.
+    let before = sender.ok("emit", json!({ "machine": "two" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(within(Duration::from_secs(10), || p
+        .last_is(&before, "run_finished")));
+
+    let mut client = Client::connect(&p.socket());
+    let result = client.subscribe(json!({}));
+    assert!(result.get("truncated").is_none(), "{result}");
+    let id = sender.ok("emit", json!({ "machine": "two" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events = client.events_until(Duration::from_secs(5), |e| finished(e, &id));
+    assert!(events.iter().all(|e| e["run"] == id), "{events:#?}");
+    let seqs: Vec<u64> = events
+        .iter()
+        .map(|e| e["event"]["seq"].as_u64().unwrap())
+        .collect();
+    let on_disk = p.events(&id);
+    assert_eq!(seqs, (1..=on_disk.len() as u64).collect::<Vec<_>>());
+    for (got, written) in events.iter().zip(&on_disk) {
+        // The line as written.
+        assert_eq!(&got["event"], written);
+        assert_eq!(got["machine"], "two");
+        let late = got["read_at"].as_i64().unwrap() - ts_ms(written);
+        assert!(late < 1000, "read {late} ms after it was written: {got}");
+    }
+    let states: Vec<&str> = on_disk
+        .iter()
+        .filter(|e| e["type"] == "transition")
+        .filter_map(|e| e["to"].as_str())
+        .collect();
+    assert_eq!(states, ["first", "second", "done"]);
+    assert_eq!(events.last().unwrap()["event"]["type"], "run_finished");
+    // The cursors never go back.
+    let cursors: Vec<&str> = events
+        .iter()
+        .map(|e| e["cursor"].as_str().unwrap())
+        .collect();
+    assert!(cursors.windows(2).all(|w| w[0] <= w[1]), "{cursors:?}");
+}
+
+/// AC: a client that disconnects with the last cursor it saw, while one run finishes, one
+/// starts and one waits, gets every event it had not received when it subscribes again
+/// with `after`: the `(run, seq)` it received, before and after, are every event on disk.
+#[test]
+fn a_returning_subscriber_replays_every_event_it_missed() {
+    let p = Project::new(5);
+    p.machine("busy", BUSY, BUSY_WORK);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+    // A run that finished long before: without one, no run on disk reaches back to the
+    // cursor, and the result says `truncated` (decree cannot tell a fresh project from a
+    // pruned one).
+    let old = "20260101T000000.000000Z-000000";
+    common::write_file(
+        &p.decree().join("runs").join(old).join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({ "v": 1, "seq": 1, "ts": "2026-01-01T00:00:00.000Z", "type": "run_finished",
+                    "run_id": old, "machine": "gate", "trigger": "inbox",
+                    "trace_id": "1".repeat(32), "state": "done", "duration_ms": 1 })
+        ),
+    );
+
+    let mut client = Client::connect(&p.socket());
+    let first = client.subscribe(json!({}));
+    let x = sender.ok("emit", json!({ "machine": "busy" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let seen = client.events_until(Duration::from_secs(5), |e| !e.is_empty());
+    let cursor = seen.last().unwrap()["cursor"].as_str().unwrap().to_string();
+    assert!(cursor.as_str() >= first["cursor"].as_str().unwrap());
+    drop(client);
+
+    // While it is away: `x` finishes, `y` starts, `z` waits.
+    fs::write(p.tmp.path().join("release"), "").unwrap();
+    assert!(within(Duration::from_secs(10), || p.last_is(&x, "run_finished")));
+    let y = sender.ok("emit", json!({ "machine": "busy" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let z = sender.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_id(&p, &z);
+    assert!(within(Duration::from_secs(10), || !p.events(&y).is_empty()));
+    let everything = p.all_events();
+    // Every event written since it first subscribed.
+    let on_disk: std::collections::BTreeSet<_> = everything
+        .iter()
+        .filter(|(run, _)| run != old)
+        .cloned()
+        .collect();
+
+    let mut back = Client::connect(&p.socket());
+    let result = back.subscribe(json!({ "after": cursor }));
+    assert_eq!(result["cursor"], cursor, "the replay starts at the cursor");
+    assert!(result.get("truncated").is_none(), "{result}");
+    let had = keys(&seen);
+    let replayed = back.events_until(Duration::from_secs(5), |e| {
+        had.union(&keys(e))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            == on_disk
+    });
+    let missing: Vec<_> = on_disk
+        .difference(&had.union(&keys(&replayed)).cloned().collect())
+        .cloned()
+        .collect();
+    assert!(missing.is_empty(), "{missing:?}");
+    // Each run's events come in `seq` order.
+    for run in [&x, &y, &z] {
+        let seqs: Vec<u64> = replayed
+            .iter()
+            .filter(|e| e["run"] == run.as_str())
+            .map(|e| e["event"]["seq"].as_u64().unwrap())
+            .collect();
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{run}: {seqs:?}");
+    }
+
+    // A cursor older than every run on disk replays what is there, and says so.
+    let mut early = Client::connect(&p.socket());
+    let result = early.subscribe(json!({ "after": "2000-01-01T00:00:00.000000Z" }));
+    assert_eq!(result["truncated"], true, "{result}");
+    let all = early.events_until(Duration::from_secs(5), |e| keys(e) == everything);
+    assert_eq!(keys(&all), everything);
+
+    // A cursor that is not one, or an unknown machine, is refused.
+    early.refused("events.subscribe", json!({ "after": "soon" }), -32602);
+    early.refused("events.subscribe", json!({ "machines": ["nope"] }), -32602);
+    fs::write(p.tmp.path().join("release"), "").unwrap();
+}
+
+/// AC: a subscribed client receives a waiting run's `run_finished` within a second of
+/// `decree cancel <id>` from a shell: another process's write, which its `wake` makes the
+/// daemon look for.
+#[test]
+fn a_cancel_from_a_shell_reaches_a_subscriber_within_a_second() {
+    let p = Project::new(5);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+    let z = sender.ok("emit", json!({ "machine": "gate" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_id(&p, &z);
+    let mut client = Client::connect(&p.socket());
+    client.subscribe(json!({}));
+    let out = p.cmd(&["cancel", &z]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let events = client.events_until(Duration::from_secs(5), |e| finished(e, &z));
+    let finish = events.last().unwrap();
+    let late = finish["read_at"].as_i64().unwrap() - ts_ms(&finish["event"]);
+    assert!(late < 1000, "read {late} ms after it was written");
+    assert_eq!(finish["event"]["cancelled"], true);
+}
+
+/// AC: a subscription with `machines: ["a"]` hears `a`'s runs and their child run of
+/// machine `b`, named by its root's machine `a`, and none of `b`'s own runs.
+#[test]
+fn machines_selects_runs_by_their_root_runs_machine() {
+    let p = Project::new(5);
+    p.machine("a", PARENT, NOOP);
+    p.machine("b", CHILD, NOOP);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+    let mut client = Client::connect(&p.socket());
+    client.subscribe(json!({ "machines": ["a"] }));
+    let own = sender.ok("emit", json!({ "machine": "b" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(within(Duration::from_secs(10), || p.last_is(&own, "run_finished")));
+    let a = sender.ok("emit", json!({ "machine": "a" }))["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events = client.events_until(Duration::from_secs(5), |e| finished(e, &a));
+    let children = p.children(&a);
+    assert_eq!(children.len(), 1, "{children:?}");
+    let child = &children[0];
+    assert!(
+        events.iter().all(|e| e["run"] != own.as_str()),
+        "{events:#?}"
+    );
+    assert!(events.iter().all(|e| e["machine"] == "a"), "{events:#?}");
+    let child_events: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["run"] == child.as_str())
+        .collect();
+    assert!(!child_events.is_empty());
+    assert!(child_events.iter().all(|e| e["event"]["machine"] == "b"));
+    let wanted: std::collections::BTreeSet<_> = p
+        .all_events()
+        .into_iter()
+        .filter(|(run, _)| run == &a || run == child)
+        .collect();
+    assert_eq!(keys(&events), wanted);
+}
+
+/// AC: a client that stops reading never delays a run; once more events are written than
+/// its buffer holds, it gets `events.overflow` with a cursor, and nothing after it; a
+/// subscribe from that cursor replays the rest.
+#[test]
+fn a_client_that_stops_reading_overflows_and_replays_the_rest() {
+    let p = Project::new(5);
+    p.machine("spin", SPIN, NOOP);
+    let _daemon = p.daemon(&["--interval", "1h"]);
+    let mut sender = Client::connect(&p.socket());
+
+    // Sixteen runs, eight at once, about 3200 events: the time they take with no subscriber, then
+    // with one that reads nothing.
+    let spin = |sender: &mut Client| {
+        let start = Instant::now();
+        let ids: Vec<String> = (0..16)
+            .map(|_| {
+                sender.ok("emit", json!({ "machine": "spin" }))["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert!(within(Duration::from_secs(120), || ids
+            .iter()
+            .all(|id| p.last_is(id, "run_finished"))));
+        (ids, start.elapsed())
+    };
+    let (_, unwatched) = spin(&mut sender);
+    let mut slow = Client::connect(&p.socket());
+    slow.subscribe(json!({}));
+    let (ids, watched) = spin(&mut sender);
+    assert!(
+        watched < unwatched * 3 + Duration::from_secs(2),
+        "a client that reads nothing slowed the runs: {watched:?} against {unwatched:?}"
+    );
+    let total: usize = ids.iter().map(|id| p.events(id).len()).sum();
+    assert!(total > 3 * 1024, "{total} events");
+
+    // It reads now: some events, then the overflow, then nothing.
+    let mut got = Vec::new();
+    let overflow = loop {
+        let notification = slow
+            .notification(Duration::from_secs(5))
+            .expect("an events.overflow");
+        match notification["method"].as_str().unwrap() {
+            "event" => got.push(notification["params"].clone()),
+            "events.overflow" => break notification["params"].clone(),
+            other => panic!("{other}"),
+        }
+    };
+    assert!(got.len() < total, "{} of {total}", got.len());
+    assert!(slow.notification(Duration::from_millis(300)).is_none());
+    if let Some(last) = got.last() {
+        assert_eq!(overflow["cursor"], last["cursor"]);
+    }
+
+    // Subscribing from the overflow's cursor replays the rest.
+    let mut back = Client::connect(&p.socket());
+    back.subscribe(json!({ "after": overflow["cursor"] }));
+    let wanted: std::collections::BTreeSet<_> = p
+        .all_events()
+        .into_iter()
+        .filter(|(run, _)| ids.contains(run))
+        .collect();
+    let had = keys(&got);
+    let rest = back.events_until(Duration::from_secs(5), |e| {
+        let all: std::collections::BTreeSet<_> = had.union(&keys(e)).cloned().collect();
+        wanted.is_subset(&all)
+    });
+    let all: std::collections::BTreeSet<_> = had.union(&keys(&rest)).cloned().collect();
+    assert!(wanted.is_subset(&all));
 }

@@ -749,60 +749,78 @@ impl Context {
 }
 
 impl Context {
-    /// The root run of run `run_id`, whose `trigger` and `parent` are given: the run whose
-    /// folder is its `DECREE_ROOT_RUN_DIR` (docs/reference/scripts.md, Environment). Each
-    /// run's `parent` is followed while the run is a child run helping its parent's work,
-    /// `trigger: invoke` from a `machine` or `model` invoke. It stops at a run that started
-    /// work of its own: one queued as a message (`emit`, `cron`, `inbox`), and the child of a
-    /// `machine: { message }` invoke, whose parent's `waiting` event names the file it ran.
-    /// A parent whose folder is gone (pruned) ends the chain.
+    /// The root run of run `run_id`, whose `trigger` and `parent` are given (`root_run`).
     fn root_run(
         &self,
         run_id: &str,
         trigger: &str,
         parent: Option<&str>,
     ) -> Result<String, InterpreterError> {
-        let mut root = run_id.to_string();
-        let mut trigger = trigger.to_string();
-        let mut next = parent.map(String::from);
-        // A run met twice is a loop. No depth bounds the walk: a run recorded under a higher
-        // `max_depth` than today's still finds its root.
-        let mut seen = std::collections::HashSet::from([root.clone()]);
-        while let Some(id) = next {
-            if trigger != "invoke" || self.ran_as_message(&id, &root)? {
-                break;
-            }
-            if !seen.insert(id.clone()) {
-                return Err(InterpreterError::Message {
-                    path: self.runs_dir().join(run_id).join(MESSAGE_FILE),
-                    message: format!("its chain of `parent` runs loops at {id}"),
-                });
-            }
-            let path = self.runs_dir().join(&id).join(MESSAGE_FILE);
-            (trigger, next) = if path.is_file() {
-                let message = Message::read(&path)?;
-                (
-                    message.text("trigger").unwrap_or("inbox").to_string(),
-                    message.text("parent").map(String::from),
-                )
-            } else {
-                (String::new(), None)
-            };
-            root = id;
-        }
-        Ok(root)
+        root_run(&self.runs_dir(), run_id, trigger, parent, |id| {
+            self.events(id)
+        })
     }
+}
 
-    /// Whether run `parent` started child run `child` from a message file (`machine: {
-    /// message }`): its `waiting` event for the child names the file.
-    fn ran_as_message(&self, parent: &str, child: &str) -> Result<bool, InterpreterError> {
-        if !self.runs_dir().join(parent).join(EVENTS_FILE).is_file() {
-            return Ok(false);
+/// The root run of run `run_id` in `runs_dir`, whose `trigger` and `parent` are given: the run
+/// whose folder is its `DECREE_ROOT_RUN_DIR` (docs/reference/scripts.md, Environment). Each
+/// run's `parent` is followed while the run is a child run helping its parent's work,
+/// `trigger: invoke` from a `machine` or `model` invoke. It stops at a run that started
+/// work of its own: one queued as a message (`emit`, `cron`, `inbox`), and the child of a
+/// `machine: { message }` invoke, whose parent's `waiting` event names the file it ran.
+/// A parent whose folder is gone (pruned) ends the chain. `events` reads a run's log.
+pub(crate) fn root_run(
+    runs_dir: &Path,
+    run_id: &str,
+    trigger: &str,
+    parent: Option<&str>,
+    events: impl Fn(&str) -> Result<Vec<Event>, InterpreterError>,
+) -> Result<String, InterpreterError> {
+    let mut root = run_id.to_string();
+    let mut trigger = trigger.to_string();
+    let mut next = parent.map(String::from);
+    // A run met twice is a loop. No depth bounds the walk: a run recorded under a higher
+    // `max_depth` than today's still finds its root.
+    let mut seen = std::collections::HashSet::from([root.clone()]);
+    while let Some(id) = next {
+        if trigger != "invoke" || ran_as_message(runs_dir, &id, &root, &events)? {
+            break;
         }
-        Ok(self.events(parent)?.iter().any(|e| {
-            is_type(e, "waiting") && text(e, "child") == Some(child) && text(e, "message").is_some()
-        }))
+        if !seen.insert(id.clone()) {
+            return Err(InterpreterError::Message {
+                path: runs_dir.join(run_id).join(MESSAGE_FILE),
+                message: format!("its chain of `parent` runs loops at {id}"),
+            });
+        }
+        let path = runs_dir.join(&id).join(MESSAGE_FILE);
+        (trigger, next) = if path.is_file() {
+            let message = Message::read(&path)?;
+            (
+                message.text("trigger").unwrap_or("inbox").to_string(),
+                message.text("parent").map(String::from),
+            )
+        } else {
+            (String::new(), None)
+        };
+        root = id;
     }
+    Ok(root)
+}
+
+/// Whether run `parent` started child run `child` from a message file (`machine: {
+/// message }`): its `waiting` event for the child names the file.
+fn ran_as_message(
+    runs_dir: &Path,
+    parent: &str,
+    child: &str,
+    events: impl Fn(&str) -> Result<Vec<Event>, InterpreterError>,
+) -> Result<bool, InterpreterError> {
+    if !runs_dir.join(parent).join(EVENTS_FILE).is_file() {
+        return Ok(false);
+    }
+    Ok(events(parent)?.iter().any(|e| {
+        is_type(e, "waiting") && text(e, "child") == Some(child) && text(e, "message").is_some()
+    }))
 }
 
 /// The run's `data`: each `params` value, else the default (docs/reference/machines.md, Keys).

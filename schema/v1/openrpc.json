@@ -162,6 +162,44 @@
         { "$ref": "#/components/errors/InvalidParams" },
         { "$ref": "#/components/errors/InternalError" }
       ]
+    },
+    {
+      "name": "events.subscribe",
+      "summary": "Stream every run event as it is written, after replaying those from a cursor.",
+      "description": "The result is the position now. Then the daemon sends this connection an `event` notification (`x-notifications`) for every event appended to a run's events.jsonl, in each run's `seq` order, at least once: a client dedupes by `(run, event.seq)`. Without `after`, it starts with the events written after the subscribe; with `after`, it first replays every event on disk from that cursor (the runs in open/ and those that finished after it), then streams the live ones, with no gap between. `machines` keeps the runs whose root run's machine is one of them. A subscription holds at most 1024 notifications for a client that does not read; past that an `events.overflow` notification ends it, and the client subscribes again with its cursor. A second `events.subscribe` on one connection replaces the first; the subscription ends with the connection.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "after",
+          "description": "A cursor this daemon sent, in a result or a notification: replay every event from it first.",
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        },
+        {
+          "name": "machines",
+          "description": "Only the runs whose root run's machine is one of these; every run when absent. An unknown machine is `-32602`.",
+          "schema": { "type": "array", "items": { "type": "string" } }
+        }
+      ],
+      "result": {
+        "name": "subscribed",
+        "description": "The position now; with `after`, the cursor the replay starts from.",
+        "schema": {
+          "type": "object",
+          "required": ["cursor"],
+          "additionalProperties": false,
+          "properties": {
+            "cursor": { "$ref": "#/components/schemas/Cursor" },
+            "truncated": {
+              "const": true,
+              "description": "Present when no run still on disk reaches back to `after` (runs may have been pruned): what is still there is replayed."
+            }
+          }
+        }
+      },
+      "errors": [
+        { "$ref": "#/components/errors/InvalidParams" },
+        { "$ref": "#/components/errors/InternalError" }
+      ]
     }
   ],
   "x-notifications": [
@@ -187,10 +225,59 @@
           }
         }
       ]
+    },
+    {
+      "name": "event",
+      "summary": "Sent by the daemon to a connection that called `events.subscribe`: one line of a run's events.jsonl.",
+      "description": "`event` is the line as written. Sent at least once, in each run's `seq` order; `(run, event.seq)` identifies it and is the dedupe key (for NATS JetStream, `Nats-Msg-Id: <run>:<seq>`). `cursor` is the position after it.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cursor",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        },
+        {
+          "name": "run",
+          "required": true,
+          "description": "The run's id.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "machine",
+          "required": true,
+          "description": "The machine of the run's root run: the run's own, unless it is a child run helping its parent's work.",
+          "schema": { "type": "string" }
+        },
+        {
+          "name": "event",
+          "required": true,
+          "description": "The line of the run's events.jsonl, as written.",
+          "schema": { "$ref": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/events.schema.json" }
+        }
+      ]
+    },
+    {
+      "name": "events.overflow",
+      "summary": "Sent by the daemon to a subscriber 1024 notifications behind: the last on its subscription, which ends.",
+      "description": "`cursor` is that of the last event sent; `events.subscribe` with it as `after` replays the rest.",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "cursor",
+          "required": true,
+          "schema": { "$ref": "#/components/schemas/Cursor" }
+        }
+      ]
     }
   ],
   "components": {
     "schemas": {
+      "Cursor": {
+        "type": "string",
+        "minLength": 1,
+        "description": "A position in the event stream, opaque to a client, which sends it back as `after`. Every event whose `ts` is before it was sent on the connection before the notification that carried it, so a replay from it may repeat events near it and never skips one. A client dedupes by `(run, event.seq)`."
+      },
       "CreditsByMachine": {
         "type": "object",
         "description": "Each machine's credits: how many more of its messages its `queue` takes now, or `null` for a machine without `queue` (no bound: the sender bounds itself).",

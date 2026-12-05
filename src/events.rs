@@ -134,6 +134,8 @@ impl EventLog {
         line.push(b'\n');
         self.file.write_all(&line)?;
         self.next_seq += 1;
+        // The daemon's event stream sends the line to its subscribers (`stream`).
+        crate::stream::appended(&self.run_dir);
         if let Some(span) = self.trace.span_of(&event) {
             trace::append_span(&self.run_dir, &span)?;
         }
@@ -374,6 +376,35 @@ pub fn last_event(run_dir: &Path) -> io::Result<Option<Event>> {
     }
 }
 
+/// The first event in `runs/<id>/events.jsonl`: its first line with anything but whitespace
+/// in it, read a block at a time from the start, so a long log costs one small read. A
+/// missing or empty file holds none.
+pub fn first_event(run_dir: &Path) -> io::Result<Option<Event>> {
+    let file = match File::open(run_dir.join(EVENTS_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let mut head: Vec<u8> = Vec::new();
+    loop {
+        // The first line with anything but whitespace in it, once its end is read.
+        let read = head.len() as u64;
+        if let Some(start) = head.iter().position(|b| !b.is_ascii_whitespace()) {
+            match head[start..].iter().position(|&b| b == b'\n') {
+                Some(newline) => return parse_event(&head[start..start + newline]).map(Some),
+                None if read == len => return parse_event(&head[start..]).map(Some),
+                None => {}
+            }
+        } else if read == len {
+            return Ok(None);
+        }
+        let mut block = vec![0; BLOCK.min(len - read) as usize];
+        file.read_exact_at(&mut block, read)?;
+        head.extend_from_slice(&block);
+    }
+}
+
 /// One line of `events.jsonl`: a JSON object.
 fn parse_event(line: &[u8]) -> io::Result<Event> {
     match serde_json::from_slice(line) {
@@ -543,6 +574,29 @@ mod tests {
         assert_eq!(last_of(b"\n \n").unwrap(), None);
         let dir = TempDir::new().unwrap();
         assert_eq!(last_event(dir.path()).unwrap(), None);
+    }
+
+    /// `first_event` of an `events.jsonl` holding `text`.
+    fn first_of(text: &[u8]) -> io::Result<Option<Event>> {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(EVENTS_FILE), text).unwrap();
+        first_event(dir.path())
+    }
+
+    #[test]
+    fn test_first_event_reads_only_the_first_line() {
+        assert_eq!(seq(first_of(b"{\"seq\":1}\nnot json\n").unwrap()), Some(1));
+        assert_eq!(seq(first_of(b"\n  \n{\"seq\":2}\r\n").unwrap()), Some(2));
+        assert_eq!(seq(first_of(b"{\"seq\":3}").unwrap()), Some(3));
+        let long = "x".repeat(3 * BLOCK as usize);
+        let text = format!("{{\"seq\":1,\"log\":\"{long}\"}}\n{{\"seq\":2}}\n");
+        assert_eq!(seq(first_of(text.as_bytes()).unwrap()), Some(1));
+        assert_eq!(first_of(b"").unwrap(), None);
+        assert_eq!(first_of(b" \n\n").unwrap(), None);
+        let err = first_of(b"not json\n{\"seq\":2}\n").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let dir = TempDir::new().unwrap();
+        assert_eq!(first_event(dir.path()).unwrap(), None);
     }
 
     #[test]

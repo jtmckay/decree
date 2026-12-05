@@ -56,7 +56,7 @@ pub fn release(decree_dir: &Path, id: &str) -> Result<bool, InterpreterError> {
 
 /// The names in `<decree_dir>/open/` that can name a run, in `id` order. A missing folder
 /// names none; any other entry (a subfolder, an editor's swap file) is ignored.
-fn listed(decree_dir: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn listed(decree_dir: &Path) -> io::Result<Vec<String>> {
     let mut ids: Vec<String> = match fs::read_dir(dir(decree_dir)) {
         Ok(entries) => entries
             .filter_map(Result::ok)

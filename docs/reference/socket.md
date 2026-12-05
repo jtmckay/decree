@@ -19,8 +19,8 @@ Connecting is the same power as writing a message to `inbox/`, and no more. The 
 
 - One JSON value per line, UTF-8, ended by `\n`; a value never holds a raw newline (JSON escapes them). A `\r` before the `\n` is ignored, and so is a blank line.
 - Requests, notifications (no `id`), responses and batches (an array) are as the spec defines, in both directions on one connection. A notification is never answered; a batch of notifications only is not answered at all.
-- A connection may send any number of requests; each is answered in the order received. Each connection is served on its own thread, so a slow client never delays another, or a run. A `credits` notification may come between two responses, never between a request and its response; a client tells them apart by `id` (a notification has none).
-- A client must read what the daemon sends: a write to a connection that stays blocked for a second (the client reads nothing and its socket buffer is full) closes the connection.
+- A connection may send any number of requests; each is answered in the order received. Each connection is served on its own thread, so a slow client never delays another, or a run. A notification (`credits`, `event`, `events.overflow`) may come between two responses, never between a request and its response; a client tells them apart by `id` (a notification has none).
+- A client must read what the daemon sends: a response or `credits` notification whose write stays blocked for a second (the client reads nothing and its socket buffer is full) closes the connection. The event stream waits for a slow reader instead, up to its buffer ([Overflow](#overflow)).
 - Params are by name, an object; an array is `-32602`. An unknown key in params is `-32602`.
 - A line longer than 16 MiB is answered `-32600` and the connection closed.
 
@@ -108,6 +108,51 @@ A sender that queues work for decree (a front door such as decree-go, a NATS pul
 4. **The count is the truth; the credits are advice.** Another writer (a person's `decree emit`, cron, a second sender) may take a place first, so an `emit` within the credits may still be refused `-32001`. Keep the message (do not acknowledge it at the source), and send it again after the next notification raises the credits.
 5. For a machine whose credits are `null`, nothing bounds the queue: the sender bounds itself, by its own limit on messages in flight.
 
+### `events.subscribe`
+
+Stream every run event as the daemon writes it, and replay what a client missed while it was away ([D105](../decisions.md#d105-the-event-streams-cursor-is-a-time-every-earlier-event-was-sent-before)). A sender that handed decree a message learns when its run finished, and how, without reading `runs/`.
+
+Params, both optional: `after`, a cursor this daemon sent; `machines`, a list of machine names (an unknown one is `-32602`). Result: `{ "cursor": "<cursor>" }`, the position now, with `"truncated": true` when [replay](#replay) cannot reach back to `after`. Then the daemon sends the connection an `event` notification for every event appended to a run's [`events.jsonl`](runs.md#eventsjsonl):
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"events.subscribe","params":{"machines":["develop"]}}
+{"jsonrpc":"2.0","id":5,"result":{"cursor":"2026-12-05T08:07:40.454922Z"}}
+{"jsonrpc":"2.0","method":"event","params":{"cursor":"2026-12-05T08:07:40.654102Z","run":"20261205T080745.454922Z-076702","machine":"develop","event":{"v":1,"seq":1,"ts":"2026-12-05T08:07:45.512Z","type":"transition","run_id":"20261205T080745.454922Z-076702","machine":"develop","trigger":"emit","trace_id":"…","from":null,"to":"implement","source":"claim"}}}
+```
+
+- **`event`** is the line as written, valid against [`events.schema.json`](../../schema/v1/events.schema.json). **`run`** is the run's id. **`machine`** is the machine of the run's root run: the run's own, unless it is a child run helping its parent's work (a `machine` or `model` invoke, as `DECREE_ROOT_RUN_DIR` names it, [Environment](scripts.md#environment)), so a child's events reach a client watching its parent's machine. **`cursor`** is the position after this event.
+- **`machines`** keeps the runs whose root run's machine is one of them; absent, every run.
+- **Order.** Each run's events come in `seq` order. Events of different runs interleave in the order the daemon saw them.
+- **Without `after`** the stream starts with the events written after the subscribe; nothing is replayed.
+- **A second `events.subscribe`** on one connection replaces the first: the first sends nothing after the second's result. The subscription ends with the connection.
+
+#### The cursor
+
+A cursor is a string, opaque to a client: keep the latest one received, and send it back as `after`. It promises that every event whose `ts` is before it was sent on this connection before the notification that carried it. So a replay from it may repeat events near it, and never skips one: **at least once**.
+
+- **Dedupe by `(run, event.seq)`.** A run's `seq` counts its events 1, 2, 3, …, so the pair names an event, here and in `runs/`. A client that publishes onward makes it the message id: for NATS JetStream, `Nats-Msg-Id: <run>:<seq>`, whose duplicate window then drops a repeat; for CloudEvents, `id: <run>:<seq>`, with `source` the project and `type` from `event.type`.
+- **What the cursor is now.** The daemon looks for other processes' writes at every `wake` and every 200 ms; each look brings the cursor up to 5 seconds before it started, the time a writer may take between stamping an event's `ts` and its line landing. So a replay repeats the last few seconds' events at least, and a cursor trails the newest event by about that much.
+
+#### Replay
+
+With `after`, the daemon first sends every event on disk whose `ts` is at least the cursor, from the runs in `open/` ([Open runs](messages.md#open-runs)) and from every run whose last event is from then on (it reads the last line of every run once per subscribe), then the live events, with no gap and no event both missed and not replayed in between: the subscription takes live events from before it reads `runs/`, and drops those the replay already sent. The replay keeps each run's `seq` order, interleaving runs by time, and each replayed event carries a cursor that keeps the promise above. The result's `cursor` is `after` (the replay starts there), or the position now if `after` is later than it.
+
+`decree_prune` deletes old runs ([decree_prune](../../plugins/decree_prune.md)). A cursor older than the first event of every run still on disk replays what is there, and the result says so with `"truncated": true`: events between the cursor and the oldest run left may be gone. A project's very first runs, after a cursor taken before them, read the same way, since decree keeps no record of what it pruned.
+
+#### Overflow
+
+A run never waits for a client. Each subscription buffers at most **1024** notifications for a client that is not reading (beyond what the socket itself holds); the daemon waits for a slow reader for as long as the connection is open, and the buffer bounds how far behind it falls. One that falls further behind is sent a last notification, then nothing more:
+
+```json
+{"jsonrpc":"2.0","method":"events.overflow","params":{"cursor":"2026-12-05T08:07:52.120533Z"}}
+```
+
+`cursor` is that of the last event sent (or the result's, if none was). The client subscribes again with it as `after`, on this connection or another, and replay sends the rest. 1024 is a few minutes of a busy project's events, and about half a megabyte held per subscriber.
+
+#### Other processes' writes
+
+The daemon sends its own runs' events as it appends them. Another process's (`decree cancel` and `decree retry` from a shell, a second daemon, a script appending to its own log) are sent when the daemon next looks: at the `wake` those commands send, and every 200 ms while a connection subscribes. A look reads the new lines of each run in `open/`, and of each run folder created since the last look. The one write a look cannot see is to a finished run that `decree retry` reopens and a second daemon then runs to its end, all before this daemon's next look: the run is in `open/` only meanwhile. `retry`'s `wake` makes that look come at once, so the window is the moment between `retry`'s write and the look; a daemon that runs the retried run itself, or a `retry` over the socket, sends every line.
+
 ## Waking
 
 The daemon sleeps between passes on one channel that carries both "a run stopped" and "wake": a request that queued something (`emit`, `reply`, `retry`) and every `wake` send the second, and the daemon runs its pass at once. `--interval` is the longest it sleeps with nothing to wake it (default `2s`). `daemon --once`'s waits, for runs to stop and for a timer, wake on the same channel, so a reply arriving while it waits on a timer is taken at once. A daemon with a `--machine` filter wakes for any message; one that is not its machine's stays in `inbox/` for the process that runs it.
@@ -120,8 +165,8 @@ The spec's codes where one fits, and one of decree's in the implementation range
 | --- | --- | --- |
 | `-32700` Parse error | The line is not JSON (or not UTF-8). `id` is `null`. | Fix the client. The connection stays usable. |
 | `-32600` Invalid Request | Not a request object: no `"jsonrpc": "2.0"`, no string `method`, an `id` that is not a string, number or null, `params` that are not an object or array, an empty batch. | Fix the client. The connection stays usable. |
-| `-32601` Method not found | A method other than `emit`, `reply`, `retry`, `wake`, `credits`, `credits.watch`. | Fix the client. |
-| `-32602` Invalid params | Params of the wrong shape, an unknown machine named to `credits` or `credits.watch`, or what `decree emit`, `reply` or `retry` would refuse for anything but a full queue: an unknown machine, a param of the wrong type, a stale wait id, a second reply to one wait, a run that cannot be retried. | Do not send it again unchanged. |
+| `-32601` Method not found | A method other than `emit`, `reply`, `retry`, `wake`, `credits`, `credits.watch`, `events.subscribe`. | Fix the client. |
+| `-32602` Invalid params | Params of the wrong shape, an unknown machine named to `credits`, `credits.watch` or `events.subscribe`, an `after` that is not a cursor, or what `decree emit`, `reply` or `retry` would refuse for anything but a full queue: an unknown machine, a param of the wrong type, a stale wait id, a second reply to one wait, a run that cannot be retried. | Do not send it again unchanged. |
 | `-32001` Queue full | The machine's `queue` is full ([Concurrency](machines.md#concurrency)), as `decree emit`'s exit 75. `data` is `{ "machine": "<m>", "queue": <n> }`, `n` its bound. Nothing was queued. | Keep the message and send it again later: after the next `credits` notification that raises the machine's credits ([Using credits](#using-credits)). |
 | `-32603` Internal error | An I/O failure. Nothing was queued. | It may be sent again. |
 

@@ -9,10 +9,10 @@ decree runs durable state-machine workflows from plain files: every run is an ap
 | [scripts.md](scripts.md) | Resolution, execution, environment (`.decree/.env`, a machine's `env_file`), a machine's files beside its scripts, declared environment, state, run-directory files, events from an invoke |
 | [runs.md](runs.md) | The step loop, `check`, `model` and routers, sub-machines, `reply`, `events.jsonl` |
 | [cli.md](cli.md) | Every command and its exit codes |
-| [socket.md](socket.md) | The daemon's socket, `.decree/daemon.sock`: ownership, access, JSON-RPC framing, `emit`, `reply`, `retry`, `wake`, `credits` and `credits.watch` (flow control), error codes, durability |
+| [socket.md](socket.md) | The daemon's socket, `.decree/daemon.sock`: ownership, access, JSON-RPC framing, `emit`, `reply`, `retry`, `wake`, `credits` and `credits.watch` (flow control), `events.subscribe` (the run event stream, replay from a cursor), error codes, durability |
 | [plugins.md](plugins.md) | The plugin file, official plugins, `extends`, needs, `source`, installing, converting a 0.5 project |
 | [graph.md](graph.md) | `decree graph`: the Mermaid documents and how to view them |
-| [observability.md](observability.md) | Shipping `events.jsonl` and script logs to Loki; traces: W3C Trace Context, `TRACEPARENT` and `traces.jsonl` for the OpenTelemetry Collector |
+| [observability.md](observability.md) | Shipping `events.jsonl` and script logs to Loki; the socket's event stream; traces: W3C Trace Context, `TRACEPARENT` and `traces.jsonl` for the OpenTelemetry Collector |
 | [standards.md](standards.md) | The standards and prior art decree draws from, and where it deviates |
 
 Related guides: [routers](../routers.md) (router machines for other models), [services](../services.md) (long-running services next to decree) and an [escalation ladder](../escalation.md) for a develop machine (rounds with a cheap agent, then Claude, then a person). What changed between releases is in the [changelog](../../CHANGELOG.md); the files below are versioned as [Versioning](#versioning) says.

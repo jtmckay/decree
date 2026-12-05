@@ -155,7 +155,20 @@ mod tests {
         // Another machine's slots are its own.
         assert!(slots.try_take("other", 1).unwrap().is_some());
         drop(a);
-        assert!(slots.try_take("m", 2).unwrap().is_some());
+        assert!(taken_soon(&slots, "m", 2));
+    }
+
+    /// Whether a slot of `key` is taken within half a second. A lock belongs to its open
+    /// file, which a process another test forks shares until it execs, so a slot just freed
+    /// may read as held for that instant.
+    fn taken_soon(slots: &Slots, key: &str, n: usize) -> bool {
+        (0..50).any(|_| {
+            let taken = slots.try_take(key, n).unwrap().is_some();
+            if !taken {
+                thread::sleep(Duration::from_millis(10));
+            }
+            taken
+        })
     }
 
     #[test]
@@ -179,7 +192,7 @@ mod tests {
         });
         child.wait().unwrap();
         assert!(held, "the other process's slot was not counted");
-        assert!(slots.try_take("m", 1).unwrap().is_some());
+        assert!(taken_soon(&slots, "m", 1));
     }
 
     #[test]
@@ -229,6 +242,6 @@ mod tests {
         drop(a);
         assert!(slots.try_take("n", 2).unwrap().is_none());
         drop(b);
-        assert!(slots.try_take("n", 2).unwrap().is_some());
+        assert!(taken_soon(&slots, "n", 2));
     }
 }

@@ -14,11 +14,18 @@
 //! client never delays a run. A request that queued something, and every `wake`, wakes the
 //! pipeline's wait (`process::Waker`).
 //!
+//! `events.subscribe` streams each run event as it is written and replays what a returning
+//! client missed (`stream`): each subscription has its own sender thread, which writes the
+//! replay and then the live events from the subscription's bounded buffer, so a client that
+//! reads slowly holds up only its own connection.
+//!
 //! One more thread, the credits monitor, keeps each machine's credits (`queue` minus the
 //! messages B02's `admission::waiting` counts) and sends each `credits.watch` connection a
 //! `credits` notification with the machines whose credits changed. It looks every `TICK`, and
 //! at once when a request or `wake` nudges it; it counts again only when `inbox/`'s listing
 //! or the machine files changed, so a look costs one directory read and the machine files.
+//! The same thread has the event feed look for other processes' writes (`stream::Feed::look_now`)
+//! at each tick and nudge while a connection subscribes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -42,6 +49,7 @@ use crate::commands::process::Waker;
 use crate::error::DecreeError;
 use crate::layout::{DECREE_DIR, INBOX_DIR, SOCKET_FILE};
 use crate::message::MessageError;
+use crate::stream::{self, Feed, Next, Start, Subscription};
 
 /// JSON-RPC 2.0's error codes (section 5.1), and decree's one in the implementation range.
 pub(crate) const PARSE_ERROR: i64 = -32700;
@@ -129,7 +137,7 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
         Err(e) => return not(format!("cannot listen on {shown}: {e}; this one polls")),
     };
     let stop = Arc::new(AtomicBool::new(false));
-    let state = Arc::new(State::new(project_root, project, waker));
+    let state = Arc::new(State::new(project_root, project, waker, Arc::clone(&stop)));
     let thread = {
         let stop = Arc::clone(&stop);
         let state = Arc::clone(&state);
@@ -165,6 +173,7 @@ pub(crate) struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.state.feed.close();
         self.state.nudge();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -291,6 +300,10 @@ struct State {
     nudge: Condvar,
     /// The next connection's number.
     connections: AtomicU64,
+    /// The run events, for `events.subscribe`.
+    feed: Arc<Feed>,
+    /// Set when the daemon stops: subscription senders end.
+    stop: Arc<AtomicBool>,
 }
 
 /// A lock, taken even if a thread panicked while it held it: every value behind one here
@@ -300,8 +313,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl State {
-    fn new(project_root: &Path, project: Arc<Project>, waker: Waker) -> State {
+    fn new(
+        project_root: &Path,
+        project: Arc<Project>,
+        waker: Waker,
+        stop: Arc<AtomicBool>,
+    ) -> State {
+        let feed = Feed::new(&project.decree_dir);
         State {
+            feed,
+            stop,
             project_root: project_root.to_path_buf(),
             project: Mutex::new(project),
             waker,
@@ -456,6 +477,8 @@ fn monitor(stop: &AtomicBool, state: &State) {
                 .unwrap_or_else(PoisonError::into_inner);
             *nudged = false;
         }
+        // A look that fails (an unreadable log) is tried again at the next.
+        let _ = state.feed.look_now();
         if lock(&state.watchers).is_empty() {
             continue;
         }
@@ -498,15 +521,21 @@ fn serve(stream: UnixStream, state: &State) {
     let connection = Connection {
         id: state.connections.fetch_add(1, Ordering::Relaxed),
         writer: Arc::new(Mutex::new(io::BufWriter::new(writer))),
+        subscription: Mutex::new(None),
     };
     serve_lines(stream, state, &connection);
     state.unwatch(connection.id);
+    let subscription = lock(&connection.subscription).take();
+    if let Some(subscription) = subscription {
+        state.feed.unsubscribe(&subscription);
+    }
 }
 
-/// One connection's number, and its writer.
+/// One connection's number, its writer, and its event subscription.
 struct Connection {
     id: u64,
     writer: Writer,
+    subscription: Mutex<Option<Arc<Subscription>>>,
 }
 
 fn serve_lines(stream: UnixStream, state: &State, connection: &Connection) {
@@ -708,6 +737,14 @@ struct CreditsParams {
     machines: Option<Vec<String>>,
 }
 
+/// `events.subscribe`'s params.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubscribeParams {
+    after: Option<String>,
+    machines: Option<Vec<String>>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetryParams {
@@ -847,14 +884,131 @@ fn dispatch(
             state.watch(connection.id, machines, credits.clone(), &connection.writer);
             Ok(json!({ "machines": credits }))
         }
+        "events.subscribe" => {
+            let p: SubscribeParams = params(raw)?;
+            subscribe(state, connection, p)
+        }
         _ => Err(Refusal {
             code: METHOD_NOT_FOUND,
             message: "Method not found",
             data: json!(format!(
-                "no method `{method}`; the methods are emit, reply, retry, wake, credits and \
-                 credits.watch"
+                "no method `{method}`; the methods are emit, reply, retry, wake, credits, \
+                 credits.watch and events.subscribe"
             )),
         }),
+    }
+}
+
+/// `events.subscribe`: end the connection's subscription, if any; start a new one, and its
+/// sender. Its thread waits for this connection's writer, which the caller holds until the
+/// result is sent, so the result comes before any `event`.
+fn subscribe(state: &State, connection: &Connection, p: SubscribeParams) -> Result<Value, Refusal> {
+    let after = p
+        .after
+        .as_deref()
+        .map(stream::parse_cursor)
+        .transpose()
+        .map_err(Refusal::params)?;
+    let machines = match p.machines {
+        None => None,
+        Some(machines) => {
+            let project = state.project()?;
+            let machines: BTreeSet<String> = machines.into_iter().collect();
+            if let Some(unknown) = machines.iter().find(|m| !project.machines.contains_key(*m)) {
+                return Err(Refusal::params(format!("unknown machine `{unknown}`")));
+            }
+            Some(machines)
+        }
+    };
+    if let Some(previous) = lock(&connection.subscription).take() {
+        state.feed.unsubscribe(&previous);
+    }
+    let (subscription, start) = state
+        .feed
+        .subscribe(after, machines)
+        .map_err(|e| Refusal::from(DecreeError::Io(e)))?;
+    let mut result = json!({ "cursor": stream::cursor_text(start.cursor) });
+    if start.truncated {
+        result["truncated"] = json!(true);
+    }
+    *lock(&connection.subscription) = Some(Arc::clone(&subscription));
+    let writer = Arc::clone(&connection.writer);
+    let stop = Arc::clone(&state.stop);
+    let feed = Arc::clone(&state.feed);
+    std::thread::spawn(move || {
+        send_events(&subscription, start, &writer, &stop);
+        // An overflow or a write that failed: the feed sends it no more.
+        feed.unsubscribe(&subscription);
+    });
+    Ok(result)
+}
+
+/// A subscription's sender: the replay, then each live event not replayed, until the
+/// subscription ends, the daemon stops, or a write fails; after an overflow, the buffered
+/// events and then `events.overflow`.
+fn send_events(subscription: &Subscription, start: Start, writer: &Writer, stop: &AtomicBool) {
+    let alive = || !stop.load(Ordering::Relaxed) && !subscription.ended();
+    let mut last = start.cursor;
+    for note in &start.replay {
+        if !deliver(writer, &note.to_line(), alive) {
+            return;
+        }
+        last = note.cursor();
+    }
+    loop {
+        if !alive() {
+            return;
+        }
+        match subscription.next(ACCEPT_POLL) {
+            Next::Send(note) => {
+                if note.replayed_in(&start.replayed) {
+                    continue;
+                }
+                if !deliver(writer, &note.to_line(), alive) {
+                    return;
+                }
+                last = note.cursor();
+            }
+            Next::Overflow => {
+                let _ = deliver(writer, &stream::overflow_line(last), alive);
+                return;
+            }
+            Next::Ended => return,
+            Next::Idle => {}
+        }
+    }
+}
+
+/// Write `line` to the connection, waiting for a client that is slow to read as long as
+/// `alive` holds (the subscription's buffer, not this write, bounds what it falls behind);
+/// whether it was written. `alive` is checked with the writer held, so a subscription that a
+/// second `events.subscribe` replaced writes nothing after the new one's result.
+fn deliver(writer: &Writer, line: &[u8], alive: impl Fn() -> bool) -> bool {
+    let mut writer = lock(writer);
+    let retry = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+        )
+    };
+    let mut written = 0;
+    while written < line.len() {
+        if !alive() {
+            return false;
+        }
+        match writer.write(&line[written..]) {
+            Ok(0) => return false,
+            Ok(n) => written += n,
+            Err(e) if retry(&e) => {}
+            Err(_) => return false,
+        }
+    }
+    loop {
+        match writer.flush() {
+            Ok(()) => return true,
+            Err(e) if retry(&e) && alive() => {}
+            Err(_) => return false,
+        }
     }
 }
 
