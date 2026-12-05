@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde_json::json;
 use serde_norway::Value;
+use sha2::{Digest, Sha256};
 
 use crate::admission::flock;
 use crate::layout::KEYS_DIR;
@@ -94,7 +95,7 @@ impl Keys {
 
     /// The file that records `key`.
     pub fn path(&self, key: &str) -> PathBuf {
-        self.dir.join(crate::sha256::hex(key.as_bytes()))
+        self.dir.join(file_name(key))
     }
 
     /// The record of `key` if one is kept at `now`; an expired one is none.
@@ -162,6 +163,19 @@ pub fn duplicate_at_claim(
     }
 }
 
+/// The name of `key`'s file: the SHA-256 of the key (`sha2`, RustCrypto), in lowercase hex,
+/// so any key is a safe file name.
+fn file_name(key: &str) -> String {
+    use std::fmt::Write;
+    Sha256::digest(key.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            // Writing to a String cannot fail.
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
 /// The record in `path`; none when the file is missing.
 fn read(path: &Path) -> Result<Option<Record>, MessageError> {
     let text = match std::fs::read_to_string(path) {
@@ -227,6 +241,19 @@ mod tests {
         let later = Utc::now() + KEPT + TimeDelta::hours(1);
         keys.put("k1", "a-1", later).unwrap();
         assert!(ignore.is_file());
+    }
+
+    #[test]
+    fn a_key_file_is_named_by_the_sha256_of_the_key() {
+        // FIPS 180-4 examples, as `printf abc | sha256sum` prints them.
+        assert_eq!(
+            file_name("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            file_name(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]

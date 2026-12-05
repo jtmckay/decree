@@ -22,7 +22,6 @@ pub(crate) mod open;
 pub(crate) mod plugin;
 pub(crate) mod reply;
 pub(crate) mod runtime;
-pub(crate) mod sha256;
 pub(crate) mod slots;
 pub(crate) mod socket;
 pub(crate) mod stream;
