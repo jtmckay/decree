@@ -151,8 +151,8 @@ scripts:
       `decree_order` plugin runs them at each daemon start (`decree daemon`, `decree daemon --once`), one at
       a time in byte order of filename, each only once `.decree/inbox/` is empty, and records each in
       that machine's `state/order.git.txt` with its hash. An order file says how things should be:
-      editing it runs it again, so write it to be safe to re-run. A failed one stops the files after
-      it until it passes.
+      editing it runs it again, so write it to be safe to re-run. Each runs as a top-level run of its
+      own; a failed one stops the files after it until its run, retried, passes.
     - **Name order files so they keep their order.** `100-` sorts before `99-`: pad the number to
       the width the project will need (`001-`), and when a project outgrows it, continue with a
       letter prefix (`A01-`, then `B01-`), because letters sort after digits.
@@ -799,7 +799,7 @@ scripts:
     | `id` | decree only | `YYYYMMDDTHHMMSS.ffffffZ-xxxxxx`, UTC to the microsecond, so ids sort in the order messages arrived. Names the queued file and the run folder. |
     | `state` | decree only | Mirror of the run's current state, in `runs/<id>/message.md`. Never set it. |
     | `parent`, `depth` | `decree emit`, decree | The run that emitted this message (or invoked this child run), and the chain depth. |
-    | `trigger` | decree only | `cron`, `emit`, `inbox` or `invoke` (a child run, as an order file's run is). |
+    | `trigger` | decree only | `cron`, `emit` (as an order file's run is), `inbox` or `invoke` (a child run). |
     | `arrived_as` | decree only | The name a file written into `inbox/` had before it got its id. |
     | `traceparent`, `tracestate` | decree, `decree emit`, any tool | W3C Trace Context: the run joins this trace, under this span. An invalid `traceparent` is ignored and the run starts a new trace. |
     | `to`, `event` | `decree reply`, any tool | Only in a reply to a waiting run (below). |
@@ -818,14 +818,19 @@ scripts:
       that outgrows the width continues with a letter prefix (`A01-`, then `B01-`), because letters
       sort after digits.
     - **The folder's machine.** An order file runs on its folder's machine unless it names another
-      in `machine:`. It runs as a child run of the `decree_order` run, with `order: <machine>/<file>` added.
+      in `machine:`. `decree_order` queues it with `decree emit` as a top-level run of its own (no
+      `parent`), with `order: <machine>/<file>` added, and waits for it.
     - **Once, and again when it changes.** Each file that finishes in any state but `failed` is
       recorded, `<file> <sha256>`, in its machine's `state/order.git.txt` (committed). A recorded file
       does not run again; an edited one does, so write each to be safe to re-run: declare how things
       should be, not a step to repeat.
     - **Strict order.** A file starts only once `inbox/` is empty, so the follow-ups the file before
       it emitted run first; a failed follow-up has left `inbox/`, so it holds nothing back. A file
-      whose run fails stops the files after it; the next start runs it again.
+      whose run fails (or is interrupted, cancelled, waits for a person, or is held) stops the
+      files after it: the `decree_order` run ends `done` with one line naming that run and
+      `decree retry <id>`, and leaves no attention file, since the run has its own. Each start
+      looks at that same run again: retry it, and the next start records it and goes on; an
+      edited file is queued afresh.
     - **Committing.** The official `commit` script records the file in `order.git.txt` before it
       commits, so `done: { final: true, onentry: [commit] }` commits the work and the record together.
       decree never runs git itself.
@@ -1061,8 +1066,9 @@ scripts:
     | `pending` | A reply arrived, or a `retry` transition was written. | `decree daemon --once` continues it. |
     | `interrupted` | Stopped by a signal or crash. | Fix the cause, then `decree retry <id>`, as its file in `.decree/attention/` says, or `decree cancel <id>` to drop it. decree never continues it on its own. |
 
-    A failed order file stops the order files after it: the `decree_order` run fails, and the next start
-    runs that file again. `decree daemon --once` exits 1 when a run failed in its pass, naming
+    A failed order file stops the order files after it: its run has the attention file, the
+    `decree_order` run ends `done` naming it, and once `decree retry <id>` finishes it the next
+    start goes on. `decree daemon --once` exits 1 when a run failed in its pass, naming
     `decree retry <id>` for each.
 
     ## Attention
