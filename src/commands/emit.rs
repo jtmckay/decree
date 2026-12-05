@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde_norway::{Mapping, Value};
 
+use crate::admission::{self, Admission};
 use crate::cli::Format;
 use crate::commands::check::Project;
 use crate::commands::print_json;
@@ -24,7 +25,7 @@ use crate::trace::{
 /// `emits`, `max_depth` and the target machine's `data`, then queue it. Stdin that starts
 /// with frontmatter is a whole message: its frontmatter, less the keys decree sets, is the new
 /// message's, and `--machine` and `--param` override it. Otherwise stdin is the body. Prints
-/// the new id.
+/// the new id; a machine whose `queue` is full refuses it (`DecreeError::QueueFull`).
 pub fn run(
     project_root: &Path,
     machine: Option<&str>,
@@ -104,8 +105,13 @@ pub fn run(
         return Err(invalid(errors, from_stdin && params.is_empty()));
     }
 
-    let id = message::queue(&project.decree_dir, &mut message)?;
-    print_queued(&id, format)
+    // A full queue refuses the message and writes nothing (exit 75): the sender keeps it.
+    match admission::admit(&project.decree_dir, &project.machines, &mut message)? {
+        Admission::Queued(id) => print_queued(&id, format),
+        Admission::Full {
+            machine, waiting, ..
+        } => Err(DecreeError::QueueFull { machine, waiting }),
+    }
 }
 
 /// Stdin as a message, and whether it starts with frontmatter. With frontmatter, the keys

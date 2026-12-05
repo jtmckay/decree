@@ -5,7 +5,7 @@ decree runs durable state-machine workflows from plain files: every run is an ap
 | File | Subject |
 | --- | --- |
 | [messages.md](messages.md) | Frontmatter, parsing, the lifecycle of a message, replies, the run lock, order files, cron files |
-| [machines.md](machines.md) | Examples, `invoke`, keys, state, concurrency, the SCXML subset, rules, the machine schema, validation V1–V21, M2–M3, E1 and P1–P3 |
+| [machines.md](machines.md) | Examples, `invoke`, keys, state, concurrency, the SCXML subset, rules, the machine schema, validation V1–V22, M2–M3, E1 and P1–P3 |
 | [scripts.md](scripts.md) | Resolution, execution, environment (`.decree/.env`, a machine's `env_file`), a machine's files beside its scripts, declared environment, state, run-directory files, events from an invoke |
 | [runs.md](runs.md) | The step loop, `check`, `model` and routers, sub-machines, `reply`, `events.jsonl` |
 | [cli.md](cli.md) | Every command and its exit codes |

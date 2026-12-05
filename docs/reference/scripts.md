@@ -278,3 +278,12 @@ decree emit --machine feature <<'EOF'
 ## Acceptance Criteria
 EOF
 ```
+
+`decree emit` in a script exits 75 (sysexits.h `EX_TEMPFAIL`) when the target machine's `queue` is full ([Concurrency](machines.md#concurrency)), and 1 when the message is invalid, so a script can tell the two apart: 75 means nothing was queued and the same message may be sent again later; 1 means it never will be. With `set -e`, either ends the script, which takes `error`; to handle a full queue in the machine instead (a `full` transition to a state that waits and emits again, say), test the code:
+
+```bash
+code=0
+"${DECREE}" emit --machine publish < "$DECREE_RUN_DIR/issue.md" || code=$?
+if [ "$code" -eq 75 ]; then echo full > "$DECREE_EVENT_FILE"; exit 0; fi
+exit "$code"
+```

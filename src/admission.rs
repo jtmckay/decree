@@ -1,0 +1,216 @@
+//! Admission to a machine's queue (docs/reference/machines.md, Concurrency): a machine with
+//! `queue: <n>` has at most `n` of its messages waiting in `inbox/`, unclaimed. A new message
+//! for a full queue is refused, and adds no file, so its sender keeps it and tries later, as
+//! RabbitMQ's `x-max-length` with `overflow: reject-publish` refuses a publish.
+//!
+//! What counts is each inbox message whose `machine` is the machine and that is not a reply
+//! (`to:`): a reply answers a run that exists and is never refused. A run being executed,
+//! waiting or `pending` was claimed, and does not count. Admission is atomic across
+//! processes: the writer holds an exclusive `flock` on `inbox/.<machine>.queue.lock` while
+//! it counts and writes, as a run holds its concurrency slot (`crate::slots`).
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::Path;
+
+use crate::layout::INBOX_DIR;
+use crate::machine::LoadedMachine;
+use crate::message::{self, Message, MessageError};
+
+/// What became of a message offered to a machine's queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Admission {
+    /// Queued in `inbox/` with this id.
+    Queued(String),
+    /// Refused: `machine` has `queue: bound` and `waiting` messages already wait.
+    Full {
+        machine: String,
+        waiting: usize,
+        bound: usize,
+    },
+}
+
+/// Queue `message` in `inbox/` (`message::queue`) unless its machine's queue is full. A
+/// reply, a message whose machine has no `queue`, or one naming no loaded machine is queued
+/// without a count: `decree check` (M2) and the claim deal with the last.
+pub fn admit(
+    decree_dir: &Path,
+    machines: &BTreeMap<String, LoadedMachine>,
+    message: &mut Message,
+) -> Result<Admission, MessageError> {
+    let bounded = if message.frontmatter.contains_key("to") {
+        None
+    } else {
+        message
+            .machine()
+            .and_then(|m| machines.get(m))
+            .and_then(|m| Some((m.id.clone(), m.queue_bound()?)))
+    };
+    let Some((machine, bound)) = bounded else {
+        return message::queue(decree_dir, message).map(Admission::Queued);
+    };
+    let inbox = decree_dir.join(INBOX_DIR);
+    std::fs::create_dir_all(&inbox).map_err(io_err(&inbox))?;
+    let _lock = lock(&inbox, &machine)?;
+    let waiting = waiting(decree_dir)?.get(&machine).copied().unwrap_or(0);
+    if waiting >= bound {
+        return Ok(Admission::Full {
+            machine,
+            waiting,
+            bound,
+        });
+    }
+    message::queue(decree_dir, message).map(Admission::Queued)
+}
+
+/// How many messages wait in `inbox/` for each machine: each `*.md` whose frontmatter parses,
+/// names a `machine` and has no `to` (not a reply). A file another process claims while this
+/// reads is not counted. Reads each file once.
+pub fn waiting(decree_dir: &Path) -> Result<BTreeMap<String, usize>, MessageError> {
+    let inbox = decree_dir.join(INBOX_DIR);
+    let entries = match std::fs::read_dir(&inbox) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(io_err(&inbox)(e)),
+    };
+    let mut counts = BTreeMap::new();
+    for entry in entries {
+        let entry = entry.map_err(io_err(&inbox))?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !name.ends_with(".md") || name.starts_with('.') {
+            continue;
+        }
+        let message = match Message::read(&entry.path()) {
+            Ok(message) => message,
+            // Claimed, or not a message decree can read: neither waits for a machine.
+            Err(MessageError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(MessageError::Io { path, source }) => {
+                return Err(MessageError::Io { path, source })
+            }
+            Err(MessageError::Parse { .. }) => continue,
+        };
+        if message.frontmatter.contains_key("to") {
+            continue;
+        }
+        if let Some(machine) = message.machine() {
+            *counts.entry(machine.to_string()).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
+}
+
+/// The exclusive lock on `inbox/.<machine>.queue.lock`, waiting for it: held while one
+/// writer counts and writes. Dropping the file frees it, as does the process ending.
+fn lock(inbox: &Path, machine: &str) -> Result<File, MessageError> {
+    let path = inbox.join(format!(".{machine}.queue.lock"));
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(io_err(&path))?;
+    loop {
+        // SAFETY: flock on a descriptor this function owns; it reads no memory.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(io_err(&path)(err));
+        }
+    }
+}
+
+fn io_err(path: &Path) -> impl Fn(io::Error) -> MessageError + '_ {
+    move |source| MessageError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::load_machine_text;
+    use tempfile::TempDir;
+
+    fn machines(queue: &str) -> BTreeMap<String, LoadedMachine> {
+        let text = format!(
+            "name: m\ndescription: d\n{queue}initial: a\nstates:\n  \
+             a: {{ invoke: x, transitions: {{ done: done }} }}\n  done: {{ final: true }}\n  \
+             failed: {{ final: true }}\n"
+        );
+        let mut map = BTreeMap::new();
+        map.insert("m".to_string(), load_machine_text("m", &text).unwrap());
+        map
+    }
+
+    fn for_m() -> Message {
+        let mut message = Message::new("hi\n");
+        message.set("machine", "m");
+        message
+    }
+
+    fn inbox_len(dir: &Path) -> usize {
+        std::fs::read_dir(dir.join(INBOX_DIR))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .count()
+    }
+
+    #[test]
+    fn a_full_queue_refuses_and_writes_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let machines = machines("queue: 2\n");
+        for _ in 0..2 {
+            let admitted = admit(tmp.path(), &machines, &mut for_m()).unwrap();
+            assert!(matches!(admitted, Admission::Queued(_)), "{admitted:?}");
+        }
+        assert_eq!(
+            admit(tmp.path(), &machines, &mut for_m()).unwrap(),
+            Admission::Full {
+                machine: "m".into(),
+                waiting: 2,
+                bound: 2
+            }
+        );
+        assert_eq!(inbox_len(tmp.path()), 2);
+        // A reply is never refused, nor counted.
+        let mut reply = for_m();
+        reply.set("to", "x");
+        assert!(matches!(
+            admit(tmp.path(), &machines, &mut reply).unwrap(),
+            Admission::Queued(_)
+        ));
+        assert_eq!(waiting(tmp.path()).unwrap().get("m"), Some(&2));
+    }
+
+    #[test]
+    fn no_queue_is_no_bound_and_other_machines_do_not_count() {
+        let tmp = TempDir::new().unwrap();
+        let unbounded = machines("");
+        for _ in 0..3 {
+            admit(tmp.path(), &unbounded, &mut for_m()).unwrap();
+        }
+        let inbox = tmp.path().join(INBOX_DIR);
+        std::fs::write(inbox.join("other.md"), "---\nmachine: n\n---\n").unwrap();
+        std::fs::write(inbox.join("broken.md"), "---\nmachine: [\n").unwrap();
+        std::fs::write(inbox.join(".hidden.md"), "---\nmachine: m\n---\n").unwrap();
+        let counts = waiting(tmp.path()).unwrap();
+        assert_eq!(counts.get("m"), Some(&3));
+        assert_eq!(counts.get("n"), Some(&1));
+        // A file placed straight in `inbox/` counts toward the bound.
+        assert!(matches!(
+            admit(tmp.path(), &machines("queue: 3\n"), &mut for_m()).unwrap(),
+            Admission::Full { waiting: 3, .. }
+        ));
+    }
+}

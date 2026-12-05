@@ -30,7 +30,7 @@ use crate::interpreter::recover::{self, RunStatus};
 use crate::interpreter::{Context, Interpreter, InterpreterError, Outcome, RunInput};
 use crate::layout::MESSAGE_FILE;
 use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR};
-use crate::machine::FAILED;
+use crate::machine::{LoadedMachine, FAILED};
 use crate::message::{self, Claim, Message, RunLock, ARRIVED_AS};
 use crate::open;
 use crate::reply::{self, Delivery};
@@ -55,6 +55,7 @@ pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), Decr
         crate::commands::daemon::fire_cron_jobs(
             project_root,
             pipeline.filter(),
+            pipeline.machines(),
             "cron fired at daemon start",
             |cf| matches!(cf.when, crate::cron::When::DaemonStart),
         );
@@ -233,6 +234,11 @@ impl Pipeline {
     /// The machines this process runs.
     pub(crate) fn filter(&self) -> &MachineFilter {
         &self.filter
+    }
+
+    /// The machines as last loaded (`refresh`).
+    pub(crate) fn machines(&self) -> &BTreeMap<String, LoadedMachine> {
+        &self.ctx.machines
     }
 
     /// Whether this process runs run `id`: its root run's machine is one it runs.

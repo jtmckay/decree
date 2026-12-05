@@ -4,6 +4,10 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+### Added
+
+- A machine may bound its queue: `queue: <n>` at its root lets at most `n` of its messages wait in `inbox/`, unclaimed ([Concurrency](docs/reference/machines.md#concurrency), [D102](docs/decisions.md#d102-a-full-queue-refuses-a-new-message-with-exit-75)). A `decree emit` into a full queue, from a person or a script, queues nothing and exits 75 (sysexits.h `EX_TEMPFAIL`, try again later) with ``machine `<m>`'s queue is full (<n> waiting); try again later``, so a sender keeps the message and sends it again; every other failure keeps exit 1. A cron file that fires into a full queue is skipped, with ``cron <file>: machine `<m>`'s queue is full; skipped`` on stderr, and its next firing tries again. Replies are never refused, and a file written straight into `inbox/` counts but is not refused. Two emits racing for the last place queue one: the writer holds an `flock` on `inbox/.<machine>.queue.lock`. `decree check` validates `queue` (V22), `machine.schema.json` describes it, and `decree status` shows each bounded machine's `<waiting>/<n>` (`queued.bounded` in JSON).
+
 ### Changed
 
 - A daemon pass reads only the runs that are open, not every run the project has made ([Open runs](docs/reference/messages.md#open-runs), [D101](docs/decisions.md#d101-an-index-of-open-runs-reconciled-from-the-logs)). `.decree/open/` holds one empty file per run that has not finished; decree writes it when a run folder is created or `decree retry` reopens a run, and deletes it when the run appends `run_finished` or `decree_prune` removes the folder. Each daemon start reconciles it with `runs/`, so a project made by 0.6 needs nothing done, and deleting `open/` is safe. `decree init`'s `.decree/.gitignore` ignores `open/`; `decree upgrade` does not rewrite that file, so add the line `open/` to an existing project's `.decree/.gitignore`. Every daemon of a project should run the same decree version: a 0.6 daemon writes no `open/`, so a newer one sees the runs it starts only at its own next start.

@@ -313,7 +313,7 @@ scripts:
     | `decree install` after an upgrade | Takes the new decree's copy of every official plugin, `decree_skill` included; the next daemon start rewrites this skill, keeping other files in the skill folder. |
     | `decree` | Print a synopsis of the quick start and run nothing; run the queue with `decree daemon --once`. |
     | `decree upgrade [--yes] [--format json]` | Print how to upgrade decree (the install line, pinned with `\| sh -s -- <tag>`, and `cargo install --git … --force` for a cargo copy) and what to run in each project after, then ask y/N before running the install line, and then before running `decree install` in this project; `--yes` runs both without asking. After an upgrade, run `decree install` in each project: it writes the new schemas and installs the plugins. An agent never answers `y` for a person. |
-    | `decree emit [--machine <m>] [--param k=v]...` | Queue a message from stdin: a body for machine `m`, or a whole message whose frontmatter the flags override (`decree emit < <file>` runs a message again). Prints the new id. |
+    | `decree emit [--machine <m>] [--param k=v]...` | Queue a message from stdin: a body for machine `m`, or a whole message whose frontmatter the flags override (`decree emit < <file>` runs a message again). Prints the new id. Exits 75 when `m`'s `queue` is full (nothing queued; send it again later), 1 when the message is invalid. |
     | `decree daemon --once [--quiet] [--machine <m> \| --exclude-machine <m>]` | Start (firing `@reboot` cron files, so `decree_order` runs the order files), run everything queued: replies, pending runs, the inbox (FIFO), printing each run's output, then exit. `--quiet` for cron and CI. `--machine` runs only those machines, `--exclude-machine` all but those (repeatable, comma-separated; or `DECREE_MACHINES`, `DECREE_EXCLUDE_MACHINES`), so several processes can share one folder. |
     | `decree retry <id> [--state <s>]` | Make a failed or interrupted run pending again; a running `decree daemon`, or the next `decree daemon --once`, continues it. The failure message prints the exact command. |
     | `decree daemon [--interval <duration>] [--machine <m> \| --exclude-machine <m>]` | The same, in a loop, with scheduled cron, every `2s` by default; `--machine` and `--exclude-machine` as for `--once`. |
@@ -513,6 +513,7 @@ scripts:
     | Root | `state_files` | `name: description`: what the machine keeps between runs in `.decree/machines/<machine>/state/` (`$DECREE_STATE_DIR`). A name is a file or folder directly in that folder, `^[A-Za-z0-9][A-Za-z0-9._-]*$`; a description says what it is and which states read or write it (V14). `decree check` warns about undeclared files there. |
     | Root | `concurrency` | How many runs of this machine may execute at once, across processes (default 1). Machines run beside each other; a waiting run holds no slot (V14). |
     | Root | `concurrency_group` | Machines naming one group share its slots, such as those editing one work tree (`worktree`: `decree_develop`, `decree_qa`, `decree_infra`); each gives the same `concurrency` (V14); no chain of invokes may lead from a group back to it (V20). |
+    | Root | `queue` | How many of this machine's messages may wait in `inbox/`, unclaimed (default: no bound; V22). A `decree emit` into a full queue queues nothing and exits 75 (try again later), and a cron file firing into it is skipped; a reply is never refused, and claimed runs do not count. |
     | Root | `env_file` | `.env.<name>`: a gitignored dotenv file in `.decree/` whose variables this machine's scripts get, over `.decree/.env` and the process environment; no other machine's scripts see them (V14). |
     | Root | `onentry`, `onexit` | Scripts run once when the run starts, and once after a root final state is entered. |
     | Root | `initial`, `states` | Required. `initial` is a direct child. |
@@ -762,7 +763,7 @@ scripts:
 
     ## Validation
 
-    `decree check` runs rules V1–V21 (names, targets, `failed` exists, reachability, every script
+    `decree check` runs rules V1–V22 (names, targets, `failed` exists, reachability, every script
     name resolves, decision states cover their events, options have descriptions, `emits` and
     `router` name real machines, no invoke cycles, nothing outside the SCXML subset) and M2–M3 (every
     inbox message and cron file parses and names a machine with valid `params`)
