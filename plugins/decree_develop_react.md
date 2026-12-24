@@ -168,4 +168,4 @@ As `decree_develop` does (`clean_tree`, `precheck`, `implement`, `gate`, `fix`, 
 
 1. `decree install decree_develop_react`. `decree_develop_react` is never edited: to add the project's own checks or rules, write a plugin of your own that extends it (`name: app_develop`, `extends: decree_develop_react`) holding its own `scripts/gate.sh` or `scripts/conventions.md`, and send messages to that. A project with a React front end and a Rust or Node back end adds both variants and names one in each message.
 2. Write an order file, `.decree/machines/decree_develop_react/order/A01-<what>.md`, saying what to change and how to tell it is done.
-3. Run `decree daemon --once`, or keep `decree daemon` running: the official `decree_order` plugin runs the file at start.
+3. Run `decree daemon --once`: the official `decree_order` plugin runs the file at start. Do this each time while you build; `decree daemon` is for later, when development is mostly complete and the system runs its automations (cron files, replies as they come). Stop it before you go back to `--once`, which is refused while a daemon runs the same machines.

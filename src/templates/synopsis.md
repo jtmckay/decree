@@ -23,7 +23,8 @@ Install or update:
 5. Some more commands:
        decree check          validate machines
        decree graph          create mermaid charts
-       decree daemon --once  process the queue, then exit
+       decree daemon --once  process the queue, then exit: use it while you build
+       decree daemon         keep running, with cron: once the system is built
        decree status         what ran, and what needs you
        decree tail           follow runs' output as they go
        decree help           or https://github.com/jtmckay/decree#readme

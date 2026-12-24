@@ -414,4 +414,4 @@ This project's develop.
 
 1. `decree install .decree/plugins/app_develop.md` (it adds `decree_develop` too). Both are installed: `machines/decree_develop/` and `machines/app_develop/`, the second with your gate. A run of `app_develop` that edits its gate edits `app_develop`'s copy, and its `commit` exports `app_develop`. To use your own infra plugin, map the need: `needs: [{decree_infra: app_infra}]`.
 2. Write an order file, `.decree/machines/app_develop/order/A01-<what>.md`, saying what to change and how to tell it is done.
-3. Run `decree daemon --once`, or keep `decree daemon` running: the official `decree_order` plugin runs the file at start.
+3. Run `decree daemon --once`: the official `decree_order` plugin runs the file at start. Do this each time while you build; `decree daemon` is for later, when development is mostly complete and the system runs its automations (cron files, replies as they come). Stop it before you go back to `--once`, which is refused while a daemon runs the same machines.

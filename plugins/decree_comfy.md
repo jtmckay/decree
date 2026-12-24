@@ -3443,11 +3443,13 @@ params:
 A unicorn running along a rainbow into a pink sunset, fantasy art.
 ```
 
-Put a message like this in `.decree/machines/decree_comfy/order/` and run `decree daemon --once`, or queue one and keep a daemon running:
+Put a message like this in `.decree/machines/decree_comfy/order/` and run `decree daemon --once`, or queue one:
 
 ```sh
 echo "A lighthouse at dawn, oil painting" | decree emit --machine decree_comfy --param method=image_flux2_text_landscape --param output=output/lighthouse
-decree daemon
+decree daemon --once
 ```
+
+Once other tools queue messages all the time, keep `decree daemon` running instead.
 
 decree's repository has four demo messages and more on commissioning renders from another machine in `examples/text-to-media/`.

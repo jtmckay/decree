@@ -70,8 +70,10 @@ Commands:
                               daemon takes them too)
   decree daemon [--interval D] [--quiet]
                               The same, plus scheduled cron, every D (default
-                              2s), until stopped; for unattended work, as
-                              --once exits while a run waits for a reply
+                              2s), until stopped: for a system that is built, to
+                              run it unattended. While building, use --once;
+                              stop the daemon first, as only one may run a
+                              machine
   decree retry ID [--state S]
                               Make a failed or interrupted run pending again,
                               in S or the state it was in; the daemon (or the

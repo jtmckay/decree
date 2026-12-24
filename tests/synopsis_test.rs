@@ -190,8 +190,8 @@ fn synopsis_steps_run_as_written() {
     )
     .unwrap();
 
-    // 5. The commands, as written. `decree tail` without an id follows runs until stopped,
-    // so it is the one left out.
+    // 5. The commands, as written, but the two that go on until stopped: `decree tail`
+    // without an id, and `decree daemon` without `--once`.
     // Each line starts with the command, in backticks or not: `decree <command>`.
     let commands: Vec<String> = steps[&5]
         .iter()
@@ -213,7 +213,8 @@ fn synopsis_steps_run_as_written() {
     ] {
         assert!(commands.iter().any(|c| c == want), "step 5 has no `{want}`");
     }
-    for command in commands.iter().filter(|c| *c != "decree tail") {
+    let endless = ["decree tail", "decree daemon"];
+    for command in commands.iter().filter(|c| !endless.contains(&c.as_str())) {
         decree(command);
     }
 
