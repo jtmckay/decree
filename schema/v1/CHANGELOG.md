@@ -6,6 +6,12 @@ Changes to the schemas in this folder. Within `v1` changes are additive only, bu
 
 ### Added
 
+- `machine.schema.json`: a `script` invoke's `backoff` (`{ initial, factor?, max? }`), the wait between its `attempts` ([machines.md](../../docs/reference/machines.md#two-kinds-of-retry)); a `data` entry's `description`.
+- `events.schema.json`: a third kind of `waiting`, a script's next attempt (`state`, `attempt`, `retry_at`), and the `received` that begins it (`event: "attempt"`, `attempt`).
+- `cli/dismiss.schema.json`: what `decree dismiss --format json` prints, `{ "dismissed": [id] }`. `cli/status.schema.json`: dismissed runs are under `finished.dismissed`, and `status <id>` gives `dismissed` (`{ at, note? }`).
+- `cli/status.schema.json`: `status <id>` of a message in inbox/ has `status: "queued"`, `state: null`, no events, `position` and `held`; `counts.unreadable` and `runs.unreadable` (`{ id, error }`), the runs whose events.jsonl cannot be read; a run's `attempt` and `retry_at` while it waits out a `backoff`.
+- `cli/emit.schema.json`: `daemon`, whether a running daemon runs the message's machine.
+- `attention.schema.json`: the status `unreadable`, whose file has no `state`.
 - `openrpc.json`: `retry`'s result is `{ redriven }`, the parent runs the retry redrove (was `{}`). `cli/retry.schema.json`: `redriven`, the same list ([cli.md, Retry](../../docs/reference/cli.md#retry)).
 - `message.schema.json`: `idempotency_key`, the sender's name for a request (1 to 255 printable ASCII characters). `openrpc.json`: `emit`'s param `idempotency_key`, and its result `emitted`, `{ id, duplicate? }`, `duplicate: true` when nothing was queued and `id` is the first message's. `cli/emit.schema.json`: `duplicate` ([Retries](../../docs/reference/messages.md#retries)).
 - `openrpc.json`: the method `events.subscribe` (`{ after?, machines? }`, result `{ cursor, truncated? }`), and the `event` (`{ cursor, run, machine, event }`, `event` referring to `events.schema.json`) and `events.overflow` (`{ cursor }`) notifications under `x-notifications`, with `components.schemas.Cursor` ([socket.md](../../docs/reference/socket.md#eventssubscribe)).

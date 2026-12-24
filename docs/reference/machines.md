@@ -150,6 +150,8 @@ spawn_followups:
   emits: [develop]                 # extension: machines its scripts may emit messages for
 ```
 
+## Two kinds of retry
+
 There are two retry mechanisms, and they mean different things. `attempts`, inside the script invoke, re-runs a crashing script in place: same state, no `onexit` or `onentry`. A transition back to an earlier state (`retry` in the decisions fragment) is a new round chosen by the machine, bounded there by the `rounds_left` check.
 
 `attempts` is a number or a list. `attempts: 2` runs the script up to twice with `$DECREE_ATTEMPT_VALUE` unset. A list gives each attempt a value, in order, and its length is the limit, as a model gateway's fallback list (LiteLLM `fallbacks`, OpenRouter `models`):
@@ -166,6 +168,22 @@ implement:
 Only `error`, a non-zero exit or a timeout, runs the next attempt. `done`, or any event the script names, such as `stop`, ends the list at once and goes to the state's `transitions`: with `attempts: [local, claude]`, a local model that writes `STOP` (and names `stop`) is never followed by Claude.
 
 Use a list when the same step, with the same inputs and the same next state, is only done by something else: a stronger model, another host. Use a transition to a different state when what happens next differs: another script, a person, a step whose output the machine branches on.
+
+**Waiting between attempts.** Attempts follow each other at once unless the script invoke has a `backoff`, for a failure that needs time to pass: a service restarting, a rate limit. It is a Step Functions `Retry`'s `IntervalSeconds`, `BackoffRate` and `MaxDelaySeconds` ([D114](../decisions.md#d114-backoff-waits-between-attempts-holding-nothing)):
+
+```yaml
+upload:
+  invoke:
+    script: { name: upload, attempts: 6, backoff: { initial: 30s, factor: 2, max: 10m } }
+  transitions: { done: done, error: ask_person }
+```
+
+`upload` is tried again 30 s after its first failure, then after 1, 2, 4 and 8 minutes. `initial` is the first wait; each later one is `factor` times the one before (default 2; 1 waits the same each time), at most `max` (default: no limit). There is no jitter: the machine's `concurrency` already bounds how many runs try at once.
+
+- Meanwhile the run is `waiting` and holds nothing: no slot, no lock. `decree status` shows the next attempt and when it runs, and `decree cancel` ends the run.
+- The time is in the run's events, so a restart of the daemon keeps it: an attempt whose time passed while none ran starts at the next start. `decree daemon --once` waits for it.
+- The state is not left: no `onexit`, no `onentry`, no new visit. The last attempt's failure is the state's `error` at once.
+- A crash during a later attempt interrupts the run, as one during the first does; decree does not run the attempt again by itself.
 
 A stronger model answering a weaker one's question (its `STOP`) is not an attempt: the question is a named event, so make it a transition to a child machine:
 
@@ -190,7 +208,7 @@ The child reads the question from `$DECREE_PARENT_RUN_DIR/STOP`, appends the ans
 
 | `invoke` | SCXML `type` | What runs | Events it produces |
 | --- | --- | --- | --- |
-| `script: { name: <script>, attempts?: <int> \| [<value>, …], timeout?: <duration> }` | `decree:script` | The script ([scripts.md](scripts.md)), once per attempt until one does not end in `error` (default 1 attempt; a list gives each its `$DECREE_ATTEMPT_VALUE`), each stopped after `timeout` ([Durations](#durations), [Execution](scripts.md#execution)). | `done` (exit 0), `error` (non-zero), or the event the script names in `$DECREE_EVENT_FILE`. |
+| `script: { name: <script>, attempts?: <int> \| [<value>, …], backoff?: { initial, factor?, max? }, timeout?: <duration> }` | `decree:script` | The script ([scripts.md](scripts.md)), once per attempt until one does not end in `error` (default 1 attempt; a list gives each its `$DECREE_ATTEMPT_VALUE`), `backoff` apart ([Waiting between attempts](#two-kinds-of-retry)), each stopped after `timeout` ([Durations](#durations), [Execution](scripts.md#execution)). | `done` (exit 0), `error` (non-zero), or the event the script names in `$DECREE_EVENT_FILE`. |
 | `check: <condition>` | `decree:check` | decree evaluates the condition. Deterministic, no AI. | `true` or `false`. |
 | `model: { question: <text>, router?: <machine>, min_confidence?: <0..1>, output?: <state> }` | `decree:model` | A router machine (default: the machine named `decree_router`) asks a model to pick one of the state's transitions ([Model](runs.md#model)). | One of the state's events; `unsure` if its confidence is below `min_confidence`; `error` if the router fails or replies with something that is not an option. |
 | `reply: { question: <text>, notify: <script>, timeout?: <duration> \| timeout_at?: <file>[#<pointer>], attention?: <bool> }` | `decree:reply` | The `notify` script tells someone or something (a person, a UI, a program) that a reply is wanted; the run pauses until a reply picks one of the state's transitions, or until `timeout` passes ([Durations](#durations), [Replies](messages.md#replies)). `timeout_at`, instead of `timeout`, ends the wait at an instant a script wrote: a file in the run's folder holding an RFC 3339 instant, or `<file>#<JSON Pointer>` for one in a JSON file, such as `job.json#/due`, read when the wait starts, as the Step Functions Wait state's `TimestampPath`; with no instant there, the event is `error` at once. `attention: false` marks a wait that needs no person, one only programs answer, such as a short `timeout` used as a timer: it gets no file in `.decree/attention/` and no `Waiting:` line ([Attention](cli.md#attention)). This is BPMN's receive task and the AWS Step Functions callback pattern, with the wait id as the task token ([Standards](standards.md)). | One of the state's events; `error` on timeout. |
@@ -227,7 +245,7 @@ A duration is a whole number of at most 9 digits followed by one unit: `s` (seco
 | --- | --- | --- | --- | --- |
 | Root | `name` | string | `<scxml name>` | Must equal the file stem. `^[a-z][a-z0-9_]*$`. |
 | Root | `description` | string | extension | Required. Used in prompts, `decree status` and graphs. |
-| Root | `data` | map of name to `{type, default, enum?}` | `<datamodel><data id>` | Optional. `type` is `string`, `int`, `number` (a JSON number: an int or a float, as in JSON Schema) or `bool`. `default` is required and must match `type`. `enum`, on `string` data only, is a non-empty list of distinct strings, as in JSON Schema: the `default` and every `params` value must be one of them. A message's `params` override the defaults; nothing else changes them. |
+| Root | `data` | map of name to `{type, default, enum?, description?}` | `<datamodel><data id>` | Optional. `type` is `string`, `int`, `number` (a JSON number: an int or a float, as in JSON Schema) or `bool`. `default` is required and must match `type`. `enum`, on `string` data only, is a non-empty list of distinct strings, as in JSON Schema: the `default` and every `params` value must be one of them. `description`, as in JSON Schema, says what the value is for, to whoever sends the message: a person, or a program that offers the machine to one, such as an MCP server; it is not empty (V14) and changes nothing in a run. A message's `params` override the defaults; nothing else changes them. |
 | Root | `state_files` | map of name to description | extension | Optional. What the machine keeps between runs in `.decree/machines/<machine>/state/` ([State](#state)). Each name is a file or folder directly in that folder, `^[A-Za-z0-9][A-Za-z0-9._-]*$` (no `/`); each description is a non-empty string (V14). |
 | Root | `concurrency` | integer, at least 1 | extension (Step Functions Map's `MaxConcurrency`) | Optional, default 1. How many runs of this machine may execute at once, across every process ([Concurrency](#concurrency), V14). |
 | Root | `concurrency_group` | name | extension (GitHub Actions' `concurrency.group`) | Optional. Machines naming the same group share its slots ([Concurrency](#concurrency), V14, V20). |
@@ -238,7 +256,7 @@ A duration is a whole number of at most 9 digits followed by one unit: `s` (seco
 | Root | `states` | map of id to state | child `<state>` and `<final>` | Required. The map key is the state's `id`. |
 | State | `final` | `true` | `<final>` | Marks a final state. Final states may only have `description`, `onentry` and `emits`. |
 | State | `description` | string | extension | Optional. |
-| State | `invoke` | script name, or a map with one key: `script`, `check`, `model`, `reply` or `machine` | `<invoke type>` | Optional on atomic states (above). `attempts` and `timeout` go inside it. |
+| State | `invoke` | script name, or a map with one key: `script`, `check`, `model`, `reply` or `machine` | `<invoke type>` | Optional on atomic states (above). `attempts`, `backoff` and `timeout` go inside it. |
 | State | `onentry`, `onexit` | list of script names | `<onentry>`, `<onexit>` | Optional. Run every time this state is entered or exited. |
 | State | `initial`, `states` | as root | `<state initial>`, child states | Present together on compound states, absent on all others. |
 | State | `transitions` | map of event to target | `<transition event target type>` | Short form `event: target`, or long form `{target, description, type}`. Not allowed on final states. |
@@ -329,7 +347,7 @@ Unknown keys fail validation everywhere: at the root, in a state, a `data` entry
 
 **Style.** Decision invokes, and anything holding prose (`question`, `description`), use block style. Short structural maps (`transitions: { done: verify }`, `{ final: true }`) may stay inline. Inside a state, keys go in this order: `description`, `invoke`, `onentry`, `onexit`, `transitions`, `emits`, then `initial` and `states` for a compound state. Defaults are not written out (no `attempts: 1`). Prose with `: ` in it (`description: Step one: build`) is not valid YAML as a plain value: quote it (`description: "Step one: build"`) or write it as a folded block scalar, `description: >-` with the text indented on the lines below. `decree check` says so at the line.
 
-**Start simple.** Write the most naive machine that does the job: one state per script, in a straight line, ending in `done`. Add decisions, loops, `data`, `attempts`, `timeout`, child machines or `emits` only when someone asks for them or a run has shown they are needed, and say why in the state's comment. The cheapest fix comes first: change the script, then `attempts`, then a transition on an event the script names, then a `check`, a `model` or `reply` decision, and last a child machine.
+**Start simple.** Write the most naive machine that does the job: one state per script, in a straight line, ending in `done`. Add decisions, loops, `data`, `attempts`, `backoff`, `timeout`, child machines or `emits` only when someone asks for them or a run has shown they are needed, and say why in the state's comment. The cheapest fix comes first: change the script, then `attempts`, then a transition on an event the script names, then a `check`, a `model` or `reply` decision, and last a child machine.
 
 ## Schema
 
@@ -370,9 +388,9 @@ The schema never accepts a machine that `decree check` rejects for its shape. It
 | V11 | Every state is reachable from root `initial`, and every non-final state can reach a root-level final state. |
 | V12 | Every script name (`script`, `notify`, `onentry`, `onexit`, root `onentry`, `onexit`) resolves to exactly one executable file ([Resolution](scripts.md#resolution)); a `reply` has a `notify` script. |
 | V13 | Every `emits` entry is an existing machine name. |
-| V14 | Every `data` default matches its `type`. `enum` appears only on `string` data, is a non-empty list of distinct strings, and holds the `default`. Every `state_files` name matches `^[A-Za-z0-9][A-Za-z0-9._-]*$`, a file or folder directly in the state folder, and has a non-empty description. An `env_file` matches `^\.env\.[A-Za-z0-9][A-Za-z0-9._-]*$` and is not `.env.example`: a file directly in `.decree/` that `.gitignore`'s `.env*` keeps out of git. `concurrency` is a whole number of at least 1, `concurrency_group` matches `^[a-z][a-z0-9_]*$`, and every machine of a group gives the same `concurrency`, the group's number of slots. |
+| V14 | Every `data` default matches its `type`. `enum` appears only on `string` data, is a non-empty list of distinct strings, and holds the `default`. A `data` entry's `description`, if any, is not empty. Every `state_files` name matches `^[A-Za-z0-9][A-Za-z0-9._-]*$`, a file or folder directly in the state folder, and has a non-empty description. An `env_file` matches `^\.env\.[A-Za-z0-9][A-Za-z0-9._-]*$` and is not `.env.example`: a file directly in `.decree/` that `.gitignore`'s `.env*` keeps out of git. `concurrency` is a whole number of at least 1, `concurrency_group` matches `^[a-z][a-z0-9_]*$`, and every machine of a group gives the same `concurrency`, the group's number of slots. |
 | V15 | Every compound state with a final child handles `done.state.<id>`, itself or through an ancestor, so the run cannot stall. |
-| V16 | Every `router` and `machine` names an existing machine, and a machine named `decree_router` exists if any `model` names no router; `params` are valid for the child's `data`; `min_confidence` is between 0 and 1; every `timeout` is a [duration](#durations); a `reply` has at most one of `timeout` and `timeout_at`, whose file is a plain path in the run's folder and whose part after `#`, if any, is a JSON Pointer; `attempts` is a positive integer or a non-empty list of values that match `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`; `attempts` and `timeout` appear only inside a `script` invoke (and `timeout` inside a `reply`), which the parser enforces with V19. |
+| V16 | Every `router` and `machine` names an existing machine, and a machine named `decree_router` exists if any `model` names no router; `params` are valid for the child's `data`; `min_confidence` is between 0 and 1; every `timeout` is a [duration](#durations); a `reply` has at most one of `timeout` and `timeout_at`, whose file is a plain path in the run's folder and whose part after `#`, if any, is a JSON Pointer; `attempts` is a positive integer or a non-empty list of values that match `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`; a `backoff` has an `initial` of at least 1s, a `factor` of at least 1, a `max` no shorter than `initial`, and `attempts` of 2 or more beside it; `attempts`, `backoff` and `timeout` appear only inside a `script` invoke (and `timeout` inside a `reply`), which the parser enforces with V19. |
 | V17 | `type: internal` appears only on a compound state's transition whose target is one of its descendants. |
 | V18 | Event names follow the Rules (a boolean key in `transitions` is the event `true` or `false`); no reserved name is a script-named event or a `model` or `reply` option. |
 | V19 | Nothing outside the SCXML subset: unknown keys fail with the name of the SCXML feature, when there is one, and the decree alternative. Each shape this format replaced fails with the one to write instead: `choose` (`model:` or `reply:`), `person:` (`reply:`, and its `ask:` is `notify:`), `input` (`output`), a bare `matches` (`{ output: <state>, matches: … }`), `max_attempts` anywhere (`attempts: <n>` or `attempts: [<value>, …]`, inside `invoke: { script: … }`), `timeout_s` on a state (inside `invoke: { script: … }`), `timeout_s` in an invoke (`timeout: <n>s\|m\|h\|d`) and `{ machine: x, params: … }` (`{ machine: { name: x, params: … } }`). |

@@ -988,3 +988,85 @@ This supersedes [D87](#d87-what-can-be-leased-is-the-projects-and-the-registry-s
 - **The 0.6 shape is taken over, not left stuck.** A 0.6 `decree_order` run upgraded while waiting in `run` on its file's child keeps a state named `run`, with `done` and `error` both leading to `adopt`, which writes that child to `runs.txt` as the file's run (its file from the child's `order:`, its hash from the order run's own `next`) and goes on to settle. The new machine reaches `run` only through a `next` event its script never sends (V11 asks every state to be reachable), as `pause` declares answers nobody sends. A new start that finds such a run holding the order lock, waiting on a child, adopts the child the same way and takes over rather than ending with `other`. In this repository, the order run that started B10 waits in `run` for it, and finishes through `adopt` once B10's run is done.
 
 **Consequences.** One problem leaves one attention file; `decree retry <id>` of a failed order file is enough for the next start to record it and go on, and a queue runner that stops on attention files stops only for the file's run. Each order file's run is `trigger: emit` with no `parent`. `decree_order` adds `state/runs.txt` and the scripts `queue`, `look`, `adopt` and `lib`; `ORDER_MAX`, the order of files, `order.git.txt` and `emit_if_changed` are unchanged. No core change was needed.
+
+## D109: A run log that cannot be read stops one run
+
+**Context.** A power loss could leave a run's `events.jsonl` with a line that is no event: a block of zeros, or half a line followed by a whole one. Every pass of the daemon reads the open runs, and an error reading one ended the pass, so one damaged file stopped every run of the project, at each start again, until a person found it. Prior art: SQLite's [write-ahead log](https://www.sqlite.org/fileformat2.html#walformat) is read up to its first invalid frame, and what follows, never committed, is ignored; systemd's journal sets a corrupt file aside and goes on in a new one; a Kubernetes [Job](https://kubernetes.io/docs/concepts/workloads/controllers/job/) that cannot run never stops the controller from running the others.
+
+**Decision.** Two cases, told apart by the last `\n`:
+
+- **A last line cut short is dropped.** A line is appended with its `\n` in one write, so a last line without it that is not JSON was never whole. While its writer lives, readers skip it; once the run's lock is free, decree cuts it off before it appends, and the run is `interrupted`, as after any crash.
+- **Any other line that is no event makes the run `unreadable`.** decree does not guess what the line said, since the run's state comes from it. The run stands still, `.decree/attention/<id>.md` names the line and says how to repair it ([Attention](reference/cli.md#attention)), `decree status` lists it apart, and every other run goes on. It holds nothing. The same goes for a run whose `message.md` is gone or cannot be read.
+- **Fewer such lines.** Every event that records what the run did next is `fsync`ed before decree goes on ([Lifecycle](reference/messages.md#lifecycle), Durability).
+
+**Consequences.** One damaged run costs one run. A person repairs it by deleting a line, then `decree retry`. Each transition costs an `fsync`, small beside the script it follows.
+
+## D110: Locks are held by flock, and one daemon runs each machine
+
+**Context.** A run's `.lock` held its process's pid, and a lock was stale when no process had that pid. After a reboot or in a container pids start again from low numbers, so the pid in a stale lock often belongs to another program: the run stayed `active` for ever, and nothing said why. Two containers sharing a folder see different pids and could take each other's live locks. Separately, two daemons started on one project by mistake (a front door's own beside a person's) both ran, sharing its messages, with nothing to say so; only one had the socket. Prior art: `flock(2)`, which the kernel frees when the holder ends, as `flock(1)` and decree's own slot locks ([D89](#d89-machines-run-at-once-each-saying-how-many-of-itself)) use it; PostgreSQL's `postmaster.pid` and `dockerd`'s pidfile, which refuse a second server on one data directory; sysexits.h `EX_TEMPFAIL`.
+
+**Decision.**
+
+- **A run's lock is a `flock`.** `runs/<id>/.lock` is held while a process holds the `flock` on it ([Run lock](reference/messages.md#run-lock)). The pid in it is for people. It appears already locked (a hard link of a file locked first), so nobody sees it free in between.
+- **A daemon refuses to start while a running one runs any of its machines**, and exits 75, naming the other's pid and the machines of both ([Several processes](reference/cli.md#several-processes)). Each registers which machines it runs in `.decree/cache/daemons/`, under a `flock` too. `decree daemon --once` is a daemon and is refused as well.
+- **Only an overlap is refused.** Daemons with `--machine` lists that share none keep running side by side, one per host or per kind of work, which is what the flag is for. One daemon per project would have taken that away.
+- **The socket passes on.** When the daemon that owns the socket ends, one still running takes it over at its next pass.
+
+**Consequences.** Breaking: a `decree daemon --once` from a crontab beside a running daemon, or two daemons with the same machines, worked and now exits 75; the running daemon does the work. An older decree tests the pid and never takes the `flock`, so every process of a project must be stopped before an upgrade. A network filesystem without working `flock` was already warned about at start.
+
+## D111: A queued message answers by its id
+
+**Context.** `decree emit` prints an id, and `decree status <id>` answered ``no run <id>`` until a daemon claimed the message, as for an id that never was. `decree cancel` could not end it either; a person deleted the file. And with no daemon running, `emit` succeeded and nothing said that nothing would happen. A program in front of decree, such as decree-go, had to keep its own list of what it had queued. Prior art: GitHub Actions' [`queued`](https://docs.github.com/en/rest/actions/workflow-runs) run status, a Kubernetes Pod's `Pending`, and Slurm's `squeue`, all of which show work that has not started under the id given at submission.
+
+**Decision.** The id `emit` prints answers from then on ([CLI](reference/cli.md#cli)).
+
+- `decree status <id>` of a message in `inbox/` says `queued`, its `position` among its machine's messages, and whether it is `held`. An id decree does not know gives the same error as before.
+- `decree cancel <id>` claims the message and ends it before anything of it runs, so its record is a cancelled run like any other and `decree retry` can still run it. Deleting the file would have left no record.
+- `decree emit` says on stderr, and as `daemon: false` in JSON, when no running daemon runs the message's machine. It still queues it and exits 0: the inbox is there so that work can wait, and a crontab's `daemon --once` is a daemon that is not running now. A flag to make it fail (`--require-daemon`) was left out; a caller that wants that reads `daemon`.
+
+**Consequences.** A caller follows a message with one command from `emit` to its end. `queued` is no run status: such a message has no folder and no events.
+
+## D112: decree reaps orphans as a container's first process
+
+**Context.** A process whose parent ends is given to process 1, which must wait for it. In a container whose command is `decree daemon`, that is decree, which waited only for its own scripts, so each process a script left behind stayed a zombie until the container's pids ran out. Prior art: [`tini`](https://github.com/krallin/tini), `docker run --init` and `dumb-init`: a small process 1 that runs the program as its child, passes signals on and reaps.
+
+**Decision.** When `decree daemon` is process 1, or a child subreaper on Linux, it forks before it starts a thread: the first process passes signals on, reaps and exits with the daemon's code, and the child is the daemon ([Where decree runs](reference/cli.md#where-decree-runs)). Reaping inside the daemon was rejected: waiting for any child takes the exit status of the scripts it runs from under it.
+
+**Consequences.** An image whose command is `decree daemon` needs no `--init`. With it, or under another process 1, decree is one process as before.
+
+## D113: A shared lease goes in turn, and its swap and end are scripts' to bound and hook
+
+**Context.** With `holders` above 1, a `decree_lease` resource let every lease in the held mode join while there was room. As long as such leases kept coming, one in another mode waited: until `max_wait` stopped the joining, 30 minutes by default. A swap had one timeout, 30 minutes, for every resource, so one that hung kept a quick resource that long. And what a lease started could only be stopped by the lease's owner, who may be gone. Prior art: a fair shared lock, such as Java's [`ReentrantReadWriteLock`](https://docs.oracle.com/en/java/javase/21/docs/api/java.base/java/util/concurrent/locks/ReentrantReadWriteLock.html) in fair mode, where a reader that asks after a waiting writer waits behind it; Slurm's `Epilog` script, which runs on a node when a job ends, whatever ended it.
+
+**Decision.** In `scripts/resources` and beside it, in the project's own plugin that extends `decree_lease` ([D99](#d99-official-plugins-are-decree_-and-never-edited-a-project-extends-one)):
+
+- **Nobody new joins once another mode waits.** Where `holders` is more than 1, a lease goes after every lease in another mode that asked before it, so the holders drain and the mode changes.
+- **`swap_timeout`**, a seventh column (default `30m`), bounds the resource's swap script. The alternative, letting a plugin that extends another patch one value of its machine, was rejected: the rules of a resource belong on its line.
+- **`scripts/settle/<resource>.sh <mode> <lease id> <state>`** runs when a lease is over: released, expired, failed or cancelled. It runs after the lease gave the resource back, so a hook that hangs or fails holds up its own run and no other lease.
+
+**Consequences.** A lease in another mode waits for the holders of the moment, not for a stream of them. The cost is more swaps when leases in two modes keep arriving: each change of the mode asked for is one. `holders` 1 is unchanged.
+
+## D114: Backoff waits between attempts, holding nothing
+
+**Context.** `attempts` ran a failed script again at once, which does not help when the failure needs time: a service restarting, a rate limit. Scripts slept instead, holding a slot of their machine for as long and losing the wait at a restart. Prior art: AWS Step Functions' [`Retry`](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html) (`IntervalSeconds`, `BackoffRate`, `MaxDelaySeconds`), Temporal's `RetryPolicy` (`initialInterval`, `backoffCoefficient`, `maximumInterval`) and a Kubernetes Job's growing delay.
+
+**Decision.** A script invoke takes `backoff: { initial, factor, max }` beside `attempts` ([Two kinds of retry](reference/machines.md#two-kinds-of-retry)). `initial` is required, `factor` is 2 unless set, `max` has no default.
+
+- **The wait is a `waiting` event** with the next `attempt` and its `retry_at`, like a `reply`'s timer: the run's lock and slot are free, `decree cancel` ends it, and a restart finds it in the log.
+- **The attempt begins with a `received` event.** Without it, a crash during that attempt would leave a log saying the run still waits, and decree would run the attempt again by itself, which it never does after a crash.
+- **`backoff` with one attempt is an error** (V16): there would be no wait, and whoever wrote it meant something.
+- **No jitter.** It spreads many clients that fail together; here a machine's `concurrency` bounds them.
+
+**Consequences.** A machine without `backoff` behaves as before. With it, a run may be `waiting` in a script's state, so a reader of `events.jsonl` that took `waiting` to mean a reply or a child sees a third kind.
+
+## D115: decree dismiss marks a failure as dealt with
+
+**Context.** A failed run stays in `decree status` and in `.decree/attention/` until it is retried and succeeds. When the problem was dealt with another way, all that was left was to delete its attention file by hand, which left the run counted as `failed`, or its folder, which lost the history. `decree cancel` refuses a finished run. Prior art: [dismissing a code scanning alert](https://docs.github.com/en/code-security/code-scanning/managing-code-scanning-alerts/resolving-code-scanning-alerts) on GitHub, with a comment and the alert kept; Sentry's archived issues, which come back when the error does.
+
+**Decision.** `decree dismiss <id>…`, or `--failed` for all of them or those of `--machine`, with an optional note ([Dismiss](reference/cli.md#dismiss)). It writes `runs/<id>/dismissed.json`, deletes the run's hold and attention file, and does the same for the failed child runs below it.
+
+- **A file, not an event.** A finished run's last event is `run_finished` ([Open runs](reference/messages.md#open-runs) rests on it), and a dismissal says nothing about what the run did, only what a person thinks of it since.
+- **Only a run that failed.** `decree cancel` is for one that has not finished.
+- **`decree retry` undoes it**: if the run fails again, that is a new failure and needs a person again.
+
+**Consequences.** `decree status` tells failures nobody has looked at from those somebody has. Nothing is deleted; `decree_prune` deletes the folder by age as before.

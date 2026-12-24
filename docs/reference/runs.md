@@ -6,8 +6,8 @@ The interpreter is deterministic everywhere except `model` and `reply` states, a
 
 The run's current state is always an atomic state, `S`.
 
-1. **Start or continue.** New run: append the claim event (`type: "transition"`, `from: null`, `event: "claimed"`, `to`: root `initial` followed down to an atomic state), mirror `state`, run root `onentry`, then the `onentry` of each state from root `initial` down to `S`. A `pending` run after `decree retry`: run root `onentry`, then the `onentry` of every ancestor of `S` and of `S` itself, outermost first; scripts must be safe to re-run. A `pending` run after a `received` event (a reply or a timeout): go to step 4 with that event; nothing is re-run, because the run only paused.
-2. **Invoke.** Run `S`'s function ([Invoke](machines.md#invoke-the-states-function)): a script ([scripts.md](scripts.md)), a check, a model, a reply, or a child machine (below). A `machine` or `model` invoke appends `waiting` for its child run and steps the child; when the child finishes, the parent continues at step 4. A `reply` invoke appends `waiting`, releases the lock and ends this step; a reply or timeout continues at step 4 ([Replies](messages.md#replies)).
+1. **Start or continue.** New run: append the claim event (`type: "transition"`, `from: null`, `event: "claimed"`, `to`: root `initial` followed down to an atomic state), mirror `state`, run root `onentry`, then the `onentry` of each state from root `initial` down to `S`. A `pending` run after `decree retry`: run root `onentry`, then the `onentry` of every ancestor of `S` and of `S` itself, outermost first; scripts must be safe to re-run. A `pending` run after a `received` event (a reply or a timeout): go to step 4 with that event; nothing is re-run, because the run only paused. A run whose script's `backoff` has passed: append `received` with `event: "attempt"` and run that attempt in step 2, with no `onentry`.
+2. **Invoke.** Run `S`'s function ([Invoke](machines.md#invoke-the-states-function)): a script ([scripts.md](scripts.md)), a check, a model, a reply, or a child machine (below). A `machine` or `model` invoke appends `waiting` for its child run and steps the child; when the child finishes, the parent continues at step 4. A script whose failed attempt has a [`backoff`](machines.md#two-kinds-of-retry) after it appends `waiting` with `retry_at`, releases the lock and ends this step; the run goes on by itself then (step 1). A `reply` invoke appends `waiting`, releases the lock and ends this step; a reply or timeout continues at step 4 ([Replies](messages.md#replies)).
 3. **The event.** An `onentry` failure gives `error`. Otherwise the event is what the function produced. A state with no `invoke` produces `done`.
 4. **Find the target.** Select the transition for the event ([Rules](machines.md#rules)): the state's own, else the nearest ancestor's. An `error` that matches nothing targets `failed`. If the target is compound, follow `initial` down to an atomic or final state. That state is `T`.
 5. **Exit.** Run `onexit` scripts from `S` outward, up to but not including the transition domain ([Rules](machines.md#rules)).
@@ -212,7 +212,7 @@ Every event carries these fields, so each line stands alone in a log pipeline:
 | `reply` | string | `reply` | The reply's filename under `received/`. |
 | `span_id` | string | Always | The decision's span. For a `model` decision with a router run, the parent of that run's run span. |
 
-**`waiting`**: the run is paused: in a `reply` state for a reply, or in a `machine` or `model` state for its child run.
+**`waiting`**: the run is paused: in a `reply` state for a reply, in a `machine` or `model` state for its child run, or in a script's state for its next attempt.
 
 | Field | Type | When | Meaning |
 | --- | --- | --- | --- |
@@ -222,13 +222,16 @@ Every event carries these fields, so each line stands alone in a log pipeline:
 | `timeout_at` | string or null | A `reply` wait | RFC 3339 deadline from the `reply` invoke's `timeout` (from now) or `timeout_at` (the instant it names), or `null` without either. |
 | `child` | string | A child wait | The child run waited for (a sub-machine or a router). |
 | `message` | string | A `machine: { message }` wait | The message file the child runs, in this run's folder. Such a child is the root of its own work ([Sub-machines](#sub-machines)). |
+| `attempt` | int | A script's `backoff` | The attempt to run next: its `DECREE_ATTEMPT`. |
+| `retry_at` | string | A script's `backoff` | RFC 3339: when it runs, at the earliest. |
 
-**`received`**: an external event arrived for a waiting run.
+**`received`**: what a waiting run waited for has come.
 
 | Field | Type | When | Meaning |
 | --- | --- | --- | --- |
 | `wait_id` | string | A reply or a timeout | The wait it answers. Absent when a child finished. |
-| `event` | string | Always | The event delivered. |
+| `event` | string | Always | The event delivered; `attempt` when a script's `backoff` is over. |
+| `attempt` | int | A script's `backoff` is over | The attempt that begins. |
 | `file` | string | A reply | The reply's filename under `received/`. |
 | `child` | string | A child finished | The child run's id; `event` is its final state (`failed` as `error`). |
 | `timed_out` | bool | A timeout | Always `true` when present; `event` is `error`. |

@@ -4,6 +4,34 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+**Upgrading:** stop every decree process of a project before installing this version. Run locks changed from a pid to a `flock`, so an older process and a newer one do not see each other's ([Several processes](docs/reference/cli.md#several-processes)). Then run `decree install` for the new `decree_lease` and `decree_prune`; the old `decree_prune` does not see the new locks.
+
+### Added
+
+- `backoff: { initial: 30s, factor: 2, max: 10m }` in a script invoke waits between its `attempts` ([Two kinds of retry](docs/reference/machines.md#two-kinds-of-retry), [D114](docs/decisions.md#d114-backoff-waits-between-attempts-holding-nothing)). Meanwhile the run is `waiting`, holds no slot of its machine, can be cancelled, and survives a restart of the daemon. `decree check` (V16) refuses one without `attempts` of 2 or more.
+- `decree dismiss <id>… | --failed [--machine <m>,…] [-m <note>]` marks failed runs as dealt with ([Dismiss](docs/reference/cli.md#dismiss), [D115](docs/decisions.md#d115-decree-dismiss-marks-a-failure-as-dealt-with)): their attention files and holds go, `decree status` counts them apart, and their history stays. `decree retry` still continues one.
+- `decree status <id>` answers for a message still in `inbox/`: `queued`, its position among its machine's messages, and whether it is held ([D111](docs/decisions.md#d111-a-queued-message-answers-by-its-id)). An unknown id gives the same error as before.
+- `decree cancel <id>` ends a queued message before anything of it runs ([Cancel](docs/reference/cli.md#cancel)).
+- `decree emit` says on stderr when no running daemon runs the message's machine, and gives `daemon` in `--format json`. The message is queued and the exit code is 0, as before.
+- A `data` entry takes an optional `description`, for whoever sends the message ([Keys](docs/reference/machines.md#keys)).
+- `decree_lease`: `scripts/resources` has a seventh column, `swap_timeout` (default `30m`), how long the resource's swap may take; and `scripts/settle/<resource>.sh <mode> <lease id> <state>` runs each time a lease is over ([D113](docs/decisions.md#d113-a-shared-lease-goes-in-turn-and-its-swap-and-end-are-scripts-to-bound-and-hook)).
+- `decree daemon` as a container's first process reaps the processes scripts leave behind, as `docker run --init` does ([Where decree runs](docs/reference/cli.md#where-decree-runs), [D112](docs/decisions.md#d112-decree-reaps-orphans-as-a-containers-first-process)). They stayed zombies.
+
+### Changed
+
+- The README, the help, the decree skill and the `decree_develop` plugins say which to run when: `decree daemon --once` while building, `decree daemon` once development is mostly complete, to run the system and its automations ([`--once` or not](docs/reference/cli.md#--once-or-not)). They named both with no preference, so agents suggested the daemon during development.
+- **Breaking:** `decree daemon` refuses to start while a running daemon runs any of the same machines, and exits 75 with ``error: another daemon owns this project: pid <pid>; …`` ([Several processes](docs/reference/cli.md#several-processes), [D110](docs/decisions.md#d110-locks-are-held-by-flock-and-one-daemon-runs-each-machine)). This includes `decree daemon --once`, so one in a crontab beside a running daemon now exits 75; remove it, as the daemon does its work. Daemons whose `--machine` lists do not overlap run side by side as before.
+- `decree_lease`, for a resource with `holders` above 1: once a lease in another mode waits, leases that ask after it no longer join the holders. The other mode waited up to `max_wait` while new ones kept joining. Where leases in two modes keep arriving, this means more swaps.
+
+### Fixed
+
+- One run whose `events.jsonl` cannot be read no longer stops the daemon and every other run ([Attention](docs/reference/cli.md#attention), [D109](docs/decisions.md#d109-a-run-log-that-cannot-be-read-stops-one-run)). A last line cut short by a crash is dropped and the run is `interrupted`; any other damage makes that run `unreadable`, with an attention file naming the line. decree also `fsync`s each event that records what a run did next, so a power loss leaves less damage.
+- A run whose lock was left by a crash is no longer `active` for ever when another program has the old pid, as after a reboot or in a container. The lock is a `flock`, which ends with its process ([Run lock](docs/reference/messages.md#run-lock)).
+- A message a crash caught between its claim and its first event is no longer lost: its run is `interrupted`, in `decree status`, and `decree retry` runs it.
+- When the daemon that owns `.decree/daemon.sock` ends, another still running takes the socket over; it polled until it was restarted ([The socket](docs/reference/cli.md#the-socket)).
+- `decree_prune` asks for a run's lock, not its pid, before it deletes the run, so it neither keeps a dead run nor deletes a live one.
+- `decree_lease`: a lease whose run is over but which never gave the resource back (its `leave` failed, or its run was deleted) no longer blocks the line, and the mode is unknown after a reboot of the host, so the next lease swaps.
+
 ## [0.6.3] - 2026-12-05
 
 ### Added

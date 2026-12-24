@@ -76,7 +76,7 @@ pub(crate) const RULES: [(&str, &str); 28] = [
     ),
     (
         "V14",
-        "Every `data` default matches its `type`. `enum` appears only on `string` data, is a non-empty list of distinct strings, and holds the `default`. Every `state_files` name matches `^[A-Za-z0-9][A-Za-z0-9._-]*$`, a file or folder directly in the state folder, and has a non-empty description. An `env_file` matches `^\\.env\\.[A-Za-z0-9][A-Za-z0-9._-]*$` and is not `.env.example`: a file directly in `.decree/` that `.gitignore`'s `.env*` keeps out of git. `concurrency` is a whole number of at least 1, `concurrency_group` matches `^[a-z][a-z0-9_]*$`, and every machine of a group gives the same `concurrency`, the group's number of slots.",
+        "Every `data` default matches its `type`. `enum` appears only on `string` data, is a non-empty list of distinct strings, and holds the `default`. A `data` entry's `description`, if any, is not empty. Every `state_files` name matches `^[A-Za-z0-9][A-Za-z0-9._-]*$`, a file or folder directly in the state folder, and has a non-empty description. An `env_file` matches `^\\.env\\.[A-Za-z0-9][A-Za-z0-9._-]*$` and is not `.env.example`: a file directly in `.decree/` that `.gitignore`'s `.env*` keeps out of git. `concurrency` is a whole number of at least 1, `concurrency_group` matches `^[a-z][a-z0-9_]*$`, and every machine of a group gives the same `concurrency`, the group's number of slots.",
     ),
     (
         "V15",
@@ -84,7 +84,7 @@ pub(crate) const RULES: [(&str, &str); 28] = [
     ),
     (
         "V16",
-        "Every `router` and `machine` names an existing machine, and a machine named `decree_router` exists if any `model` names no router; `params` are valid for the child's `data`; `min_confidence` is between 0 and 1; every `timeout` is a [duration](#durations); a `reply` has at most one of `timeout` and `timeout_at`, whose file is a plain path in the run's folder and whose part after `#`, if any, is a JSON Pointer; `attempts` is a positive integer or a non-empty list of values that match `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`; `attempts` and `timeout` appear only inside a `script` invoke (and `timeout` inside a `reply`), which the parser enforces with V19.",
+        "Every `router` and `machine` names an existing machine, and a machine named `decree_router` exists if any `model` names no router; `params` are valid for the child's `data`; `min_confidence` is between 0 and 1; every `timeout` is a [duration](#durations); a `reply` has at most one of `timeout` and `timeout_at`, whose file is a plain path in the run's folder and whose part after `#`, if any, is a JSON Pointer; `attempts` is a positive integer or a non-empty list of values that match `^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$`; a `backoff` has an `initial` of at least 1s, a `factor` of at least 1, a `max` no shorter than `initial`, and `attempts` of 2 or more beside it; `attempts`, `backoff` and `timeout` appear only inside a `script` invoke (and `timeout` inside a `reply`), which the parser enforces with V19.",
     ),
     (
         "V17",

@@ -148,7 +148,7 @@ scripts:
         [escalation ladder](https://github.com/jtmckay/decree/blob/main/docs/escalation.md)
         recipe adds them: rounds with a cheap agent, one with Claude, then a person.
     - **Ordered work is an order file**, `.decree/machines/<machine>/order/*.md`: the official
-      `decree_order` plugin runs them at each daemon start (`decree daemon`, `decree daemon --once`), one at
+      `decree_order` plugin runs them at each daemon start (`decree daemon --once` while building, or `decree daemon`), one at
       a time in byte order of filename, each only once `.decree/inbox/` is empty, and records each in
       that machine's `state/order.git.txt` with its hash. An order file says how things should be:
       editing it runs it again, so write it to be safe to re-run. Each runs as a top-level run of its
@@ -316,17 +316,25 @@ scripts:
     | `decree emit [--machine <m>] [--param k=v]... [--idempotency-key <key>]` | Queue a message from stdin: a body for machine `m`, or a whole message whose frontmatter the flags override (`decree emit < <file>` runs a message again). Prints the new id; with a key a message took in the last 24 hours, queues nothing and prints that message's id (exit 0), so a retry queues once. Exits 75 when `m`'s `queue` is full (nothing queued; send it again later), 1 when the message is invalid. |
     | `decree daemon --once [--quiet] [--machine <m> \| --exclude-machine <m>]` | Start (firing `@reboot` cron files, so `decree_order` runs the order files), run everything queued: replies, pending runs, the inbox (FIFO), printing each run's output, then exit. `--quiet` for cron and CI. `--machine` runs only those machines, `--exclude-machine` all but those (repeatable, comma-separated; or `DECREE_MACHINES`, `DECREE_EXCLUDE_MACHINES`), so several processes can share one folder. |
     | `decree retry <id> [--state <s>]` | Make a failed or interrupted run pending again; a running `decree daemon`, or the next `decree daemon --once`, continues it. The failure message prints the exact command. Retrying a child run also redrives each parent that ended because of it (took its result straight to a final state): the parent waits on the child again and takes its new result; it prints `run <parent> waits again in ...` for each. A parent that went on to another state is left alone. |
-    | `decree daemon [--interval <duration>] [--machine <m> \| --exclude-machine <m>]` | The same, in a loop, with scheduled cron, every `2s` by default; `--machine` and `--exclude-machine` as for `--once`. |
+    | `decree daemon [--interval <duration>] [--machine <m> \| --exclude-machine <m>]` | For a system that is built, not while building it: the same, in a loop, with scheduled cron, every `2s` by default; `--machine` and `--exclude-machine` as for `--once`. |
     | `decree status [<id>] [--cron] [--all] [--format json]` | Starts with `Attention:` (the files in `.decree/attention/`, those that hold first), then runs by status (`--all`: every run), and active runs in projects below; one run's events; `--cron`: cron files and when each fires next (`daemon start` for `@reboot`). |
     | `decree tail [<id>]` | Follow each run's output as it comes, or one run's until it stops. |
     | `decree reply <wait id> <event> [-m <note>]` | Answer a run waiting in a `reply` state; a run id means its current wait. |
-    | `decree cancel <id> [-m <note>]` | End a waiting, pending or interrupted run, and the child runs below it, in `failed`; no script runs, and no attention file stays. `decree retry` continues it. |
+    | `decree cancel <id> [-m <note>]` | End a queued message, or a waiting, pending or interrupted run and the child runs below it, in `failed`; no script runs, and no attention file stays. `decree retry` continues it. |
+    | `decree dismiss <id>... \| --failed [--machine <m>] [-m <note>]` | Mark failed runs as dealt with: no attention file, no hold, and their history stays. `decree retry` still continues one. |
     | `decree pause [-m <note>]` | Let the runs going now finish their step, then run nothing more until `decree resume` (no restart needed). Ctrl-C interrupts the runs instead. |
     | `decree resume` | Go on after `decree pause`. |
 
     `daemon --once` exits once nothing more can run, leaving `reply` waits for the next start;
-    `daemon` keeps polling, fires scheduled cron and continues runs as replies arrive, so unattended
-    work runs under `daemon`. Both read machines and `.env` files again before each run: an edit
+    `daemon` keeps polling, fires scheduled cron and continues runs as replies arrive.
+
+    **While building, suggest `decree daemon --once`; suggest `decree daemon` only once development is
+    mostly complete**, to run the system and its automations unattended. In development each `--once`
+    runs what is queued and the order files (which run only at a start, so a daemon left running does
+    not pick up a new one), shows the output and ends. Stop the daemon before going back to `--once`:
+    a second one for the same machines is refused with exit 75.
+
+    Both read machines and `.env` files again before each run: an edit
     applies to the next run without a restart, and an edit that fails `decree check` is not used
     until fixed (the old machines keep running and the errors are printed).
 
@@ -509,7 +517,7 @@ scripts:
     | --- | --- | --- |
     | Root | `name` | Equals the file stem; `^[a-z][a-z0-9_]*$`. |
     | Root | `description` | Required. Shown in prompts, `decree status` and graphs. |
-    | Root | `data` | `name: { type: string\|int\|number\|bool, default: ..., enum?: [...] }`. `number` is an int or a float; `enum` (string only) lists the allowed values, which the default and `params` must be one of (V14). Read-only; a message's `params` override defaults. Scripts see `DECREE_DATA_<NAME>`. |
+    | Root | `data` | `name: { type: string\|int\|number\|bool, default: ..., enum?: [...], description?: ... }`. `number` is an int or a float; `enum` (string only) lists the allowed values, which the default and `params` must be one of (V14); `description` says what it is for, to whoever sends the message. Read-only; a message's `params` override defaults. Scripts see `DECREE_DATA_<NAME>`. |
     | Root | `state_files` | `name: description`: what the machine keeps between runs in `.decree/machines/<machine>/state/` (`$DECREE_STATE_DIR`). A name is a file or folder directly in that folder, `^[A-Za-z0-9][A-Za-z0-9._-]*$`; a description says what it is and which states read or write it (V14). `decree check` warns about undeclared files there. |
     | Root | `concurrency` | How many runs of this machine may execute at once, across processes (default 1). Machines run beside each other; a waiting run holds no slot (V14). |
     | Root | `concurrency_group` | Machines naming one group share its slots, such as those editing one work tree (`worktree`: `decree_develop`, `decree_qa`, `decree_infra`); each gives the same `concurrency` (V14); no chain of invokes may lead from a group back to it (V20). |
@@ -517,7 +525,7 @@ scripts:
     | Root | `env_file` | `.env.<name>`: a gitignored dotenv file in `.decree/` whose variables this machine's scripts get, over `.decree/.env` and the process environment; no other machine's scripts see them (V14). |
     | Root | `onentry`, `onexit` | Scripts run once when the run starts, and once after a root final state is entered. |
     | Root | `initial`, `states` | Required. `initial` is a direct child. |
-    | State | `invoke` | The state's function (below). `attempts` and `timeout` go inside it. |
+    | State | `invoke` | The state's function (below). `attempts`, `backoff` and `timeout` go inside it. |
     | State | `transitions` | `event: target`, or `event: { target, description, type: internal }`. |
     | State | `onentry`, `onexit` | Scripts run every time the state is entered or exited. They produce no event. |
     | State | `initial`, `states` | Make the state compound (no `invoke`). |
@@ -539,7 +547,7 @@ scripts:
 
     | `invoke` | What runs | Events |
     | --- | --- | --- |
-    | `script: { name: <script>, attempts?: <n> \| [<value>, …], timeout?: <duration> }` | The script (see `scripts.md`), re-run in place while it fails, once per attempt (default 1), each stopped after `timeout`. A list gives each attempt its value in `$DECREE_ATTEMPT_VALUE`. | `done` (exit 0), `error` (non-zero), or the event it writes to `$DECREE_EVENT_FILE`. |
+    | `script: { name: <script>, attempts?: <n> \| [<value>, …], backoff?: { initial, factor?, max? }, timeout?: <duration> }` | The script (see `scripts.md`), re-run in place while it fails, once per attempt (default 1), each stopped after `timeout`. A list gives each attempt its value in `$DECREE_ATTEMPT_VALUE`; `backoff` waits between them. | `done` (exit 0), `error` (non-zero), or the event it writes to `$DECREE_EVENT_FILE`. |
     | `check: <condition>` | decree evaluates the condition. No AI. | `true` or `false`. |
     | `model: { question: ..., router?: <machine>, min_confidence?: 0.8, output?: <state> }` | A router machine asks a model to pick one of the state's transitions. | An option; `unsure` below `min_confidence`; `error` if the router fails. |
     | `reply: { question: ..., notify: <script>, timeout?: <duration> \| timeout_at?: <file>[#<pointer>], attention?: false }` | The `notify` script tells someone (a person, a UI, a program); the run pauses for a reply. `timeout_at` ends the wait at an instant a script wrote in the run's folder (`lease.deadline`, or `job.json#/due`). | An option; `error` on timeout. |
@@ -649,6 +657,17 @@ scripts:
 
     Only `error` (a non-zero exit or a timeout) runs the next attempt. `done`, or any event the
     script names, such as `stop`, ends the list at once and goes to the state's `transitions`.
+
+    Attempts follow each other at once. For a failure that needs time (a service restarting, a rate
+    limit), `backoff` waits between them: 30s, then 1m, 2m, … at most 10m here. Meanwhile the run is
+    `waiting`, holds no slot and survives a restart of the daemon:
+
+    ```yaml
+    upload:
+      invoke:
+        script: { name: upload, attempts: 6, backoff: { initial: 30s, factor: 2, max: 10m } }
+      transitions: { done: done, error: ask_person }
+    ```
 
     A stronger model answering a weaker one's `STOP` is not an attempt: transition to a child
     machine.
@@ -1060,11 +1079,13 @@ scripts:
 
     | Status | Meaning | What to do |
     | --- | --- | --- |
-    | `finished` | Reached a final state (`done`, `failed`, ...). | Nothing; for `failed`, what its file in `.decree/attention/` says, `decree retry <id>`; or that to run it again from a state. |
+    | `finished` | Reached a final state (`done`, `failed`, ...). | Nothing; for `failed`, what its file in `.decree/attention/` says, `decree retry <id>`; or that to run it again from a state; or `decree dismiss <id>` when it was dealt with another way. |
     | `active` | A live process holds its lock. | `decree tail` to watch it. |
-    | `waiting` | Paused for a person, or for a child run. | `decree reply <wait id> <event>`; the run's file in `.decree/attention/` and `decree daemon --once` give the commands. `decree cancel <id>` if nobody will answer. |
+    | `waiting` | Paused for a person, for a child run, or for a script's next attempt (`backoff`), which runs by itself. | `decree reply <wait id> <event>`; the run's file in `.decree/attention/` and `decree daemon --once` give the commands. `decree cancel <id>` if nobody will answer. |
     | `pending` | A reply arrived, or a `retry` transition was written. | `decree daemon --once` continues it. |
     | `interrupted` | Stopped by a signal or crash. | Fix the cause, then `decree retry <id>`, as its file in `.decree/attention/` says, or `decree cancel <id>` to drop it. decree never continues it on its own. |
+    | `unreadable` | A line of its `events.jsonl` is not an event. | Its file in `.decree/attention/` names the line: delete it, then `decree retry <id>`. Other runs go on. |
+    | `queued` | `decree status <id>` of a message still in `inbox/`, with its place in line. | Nothing; `decree cancel <id>` to drop it. |
 
     A failed order file stops the order files after it: its run has the attention file, the
     `decree_order` run ends `done` naming it, and once `decree retry <id>` finishes it the next
@@ -1074,7 +1095,7 @@ scripts:
     ## Attention
 
     `.decree/attention/<id>.md` is decree's list of what needs a person: a file per run that is
-    `failed`, `interrupted` or `waiting` in a `reply` state. Frontmatter `kind: run`, `run`, `machine`, `message`,
+    `failed`, `interrupted`, `waiting` in a `reply` state, or `unreadable`. Frontmatter `kind: run`, `run`, `machine`, `message`,
     `status`, `state`, `since`, `holds` (`.decree/schema/v1/attention.schema.json`), then what
     happened, the exact command (`decree retry <id>`, or one `decree reply <wait id>
     <option>` per option), the run's `hold` text, its `leftovers` and its `STOP` question. decree

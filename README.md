@@ -62,7 +62,7 @@ decree list
 decree install decree_develop_rust
 ```
 
-`decree install decree_develop_rust` copies it and what it extends and needs (`decree_develop`, `decree_infra`, `decree_ai`, `decree_order`) into `.decree/plugins/` and installs each into its folder, `.decree/machines/<name>/`. Commit `.decree/plugins/`, `.decree/system.md` and each machine's `graph.md`: `.decree/.gitignore` ignores the rest of what is installed. decree installs a plugin only when asked: in a fresh clone, after a pull that changes a plugin, or after upgrading decree, run `decree install` (`decree check` and `decree daemon --once` say when one is due), or start the daemon with `decree install && decree daemon` to do it at each start.
+`decree install decree_develop_rust` copies it and what it extends and needs (`decree_develop`, `decree_infra`, `decree_ai`, `decree_order`) into `.decree/plugins/` and installs each into its folder, `.decree/machines/<name>/`. Commit `.decree/plugins/`, `.decree/system.md` and each machine's `graph.md`: `.decree/.gitignore` ignores the rest of what is installed. decree installs a plugin only when asked: in a fresh clone, after a pull that changes a plugin, or after upgrading decree, run `decree install` (`decree check` and `decree daemon --once` say when one is due), or start a deployed system with `decree install && decree daemon` to do it at each start.
 
 An official plugin's name starts with `decree_`, and only an official plugin's does. It is never edited in a project: `decree install` makes its file and its installed copy this decree's, and `decree check` fails (P3) while either is not. To change what one does, write a plugin of your own that extends it, holding only what you add or replace:
 
@@ -164,6 +164,8 @@ echo "# Greet again" | decree emit --machine hello
 decree daemon --once
 ```
 
+**While you build, use `decree daemon --once`**: it runs what is queued, shows the output and ends. Once development is mostly complete, `decree daemon` runs the system and its automations: it stays, fires scheduled cron files and continues runs as replies arrive. Stop it before you go back to `--once`, which is refused while a daemon runs the same machines ([`--once` or not](docs/reference/cli.md#--once-or-not)).
+
 ## Messages
 
 A message is a markdown file with YAML frontmatter. decree reads and writes only the frontmatter and never changes the body.
@@ -229,7 +231,7 @@ Every state does one thing: it invokes a function, and the function's result is 
 
 | `invoke:` | What happens | Events |
 | --- | --- | --- |
-| `<script>`, or `script: { name: <script>, attempts: 2, timeout: 10m }` | Runs the script, re-running it up to `attempts` times and stopping it after `timeout` (a [duration](docs/reference/machines.md#durations): `90s`, `10m`, `12h`, `7d`). | `done`, `error`, or the event it writes to `$DECREE_EVENT_FILE` |
+| `<script>`, or `script: { name: <script>, attempts: 2, timeout: 10m }` | Runs the script, re-running it up to `attempts` times (at once, or after a [`backoff`](docs/reference/machines.md#two-kinds-of-retry)) and stopping it after `timeout` (a [duration](docs/reference/machines.md#durations): `90s`, `10m`, `12h`, `7d`). | `done`, `error`, or the event it writes to `$DECREE_EVENT_FILE` |
 | `check: <condition>` | A deterministic condition over a state's output, `data`, `visits` or a model's confidence, such as `check: { visits: fix, less_than: 3 }`. | `true`, `false` |
 | `model: { question: ..., output: <state> }` | A router machine asks a model to pick one of the state's transitions, with a confidence, given the `output` state's output and the message body. Below `min_confidence` the event is `unsure`. | the transition names, `unsure` |
 | `reply: { question: ..., notify: <script> }` | The `notify` script tells someone (a person, a UI, a program); the run pauses until a reply arrives. | the transition names, `error` on `timeout` |
@@ -279,14 +281,15 @@ An agent a script starts runs with your own configuration, because decree adds n
 | `decree check [--format text\|json\|sarif]` | Validate machines and pending messages; `sarif` for code scanning |
 | `decree graph` | Write a Mermaid diagram per machine, `.decree/machines/<name>/graph.md`, and `.decree/system.md` |
 | `decree daemon --once [--machine M \| --exclude-machine M]` | Start, fire `@reboot` cron files (so `decree_order` runs the order files), deliver replies, continue pending runs and drain `inbox/`, then exit; `--machine` runs only those machines, `--exclude-machine` all but those, so several processes can share one folder |
-| `decree daemon [--interval D] [--machine M \| --exclude-machine M]` | The same, plus scheduled cron, every `D` (default `2s`), until stopped: what unattended work runs under, since `--once` exits while a run waits for a person |
+| `decree daemon [--interval D] [--machine M \| --exclude-machine M]` | The same, plus scheduled cron, every `D` (default `2s`), until stopped: for a system that is built and runs its automations unattended, since `--once` exits while a run waits for a person |
 | `decree emit [--machine M] [--param K=V]...` | Queue a message from stdin, a body for `M` or a whole message; prints its id |
 | `decree reply ID EVENT [-m NOTE]` | Reply to a run waiting for a person |
 | `decree retry ID [--state S]` | Make a failed or interrupted run pending again; the daemon, or the next `decree daemon --once`, continues it |
-| `decree cancel ID [-m NOTE]` | End a waiting, pending or interrupted run, and the child runs below it, in `failed`; no script runs |
+| `decree cancel ID [-m NOTE]` | End a queued message, or a waiting, pending or interrupted run and the child runs below it, in `failed`; no script runs |
+| `decree dismiss ID... \| --failed [-m NOTE]` | Mark failed runs as dealt with: they need no one any more, and their history stays |
 | `decree pause [-m NOTE]` | Let the runs going now finish their step, then run nothing more until `decree resume`; Ctrl-C interrupts the runs instead |
 | `decree resume` | Go on after `decree pause`; a running daemon needs no restart |
-| `decree status [ID] [--all]` | What needs attention, runs by status and queued messages (`--all` lists every one); one run's events |
+| `decree status [ID] [--all]` | What needs attention, runs by status and queued messages (`--all` lists every one); one run's events, or a queued message's place in line |
 | `decree status --cron` | Cron files and when each fires next |
 | `decree tail [ID]` | Follow the live output of a run |
 | `decree upgrade` | Print how to upgrade decree: the install line, pinned to a release, and for a `cargo install` copy; then `decree install` in each project, and `decree list` to see which plugins the new version changed. Then it asks before running the install line (`--yes`: without asking) |
@@ -294,7 +297,7 @@ An agent a script starts runs with your own configuration, because decree adds n
 | `decree` | Print a synopsis of the quick start; it runs nothing (`decree daemon --once` runs the queue) |
 | `decree --version` | Print the version |
 
-`--format json` on `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `pause`, `resume`, `graph`, `upgrade`, `install`, `list` and `export` prints one JSON document, described by `schema/v1/cli/<command>.schema.json`, for CI and agents; exit codes do not change. `decree check --format sarif` prints a SARIF 2.1.0 log for GitHub code scanning, GitLab or Azure DevOps ([Machine-readable output](docs/reference/cli.md#machine-readable-output) has a GitHub Actions job).
+`--format json` on `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `dismiss`, `pause`, `resume`, `graph`, `upgrade`, `install`, `list` and `export` prints one JSON document, described by `schema/v1/cli/<command>.schema.json`, for CI and agents; exit codes do not change. `decree check --format sarif` prints a SARIF 2.1.0 log for GitHub code scanning, GitLab or Azure DevOps ([Machine-readable output](docs/reference/cli.md#machine-readable-output) has a GitHub Actions job).
 
 decree never continues a run that was stopped by a signal or a crash: the run is `interrupted` until you run `decree retry <id>`, because a kill may be deliberate; a running daemon then continues it, or the next `decree daemon --once` does. `decree daemon --once` prints the exact command that continues it.
 
@@ -327,7 +330,7 @@ There is no configuration file. Each setting is a convention, a fixed limit or a
 | --- | --- |
 | Router for a `model` invoke | The machine named `decree_router`, unless the invoke sets `router:` |
 | Default machine | None: every message names its `machine:` |
-| Retries | `attempts` in the script invoke, a number or a list of values (`[local, claude]`); default 1 (no retry) |
+| Retries | `attempts` in the script invoke, a number or a list of values (`[local, claude]`); default 1 (no retry); `backoff: { initial: 30s, factor: 2, max: 10m }` waits between them |
 | Emit depth | 10, unless `DECREE_MAX_DEPTH` in the shell or `.decree/.env` sets it |
 | Log size | Each script log is capped at 2 MiB |
 | Sharing across projects | A plugin, `.decree/plugins/<name>.md`: one file holding a machine and its scripts (`decree export`, `decree install`) |

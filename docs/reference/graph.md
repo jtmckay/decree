@@ -34,7 +34,7 @@ For each container (the root, then each compound state recursively), with 4-spac
 After the root's last line, emit notes, also at root level:
 
 - For the root: `note left of <root initial>` with lines `machine onentry: <scripts>`, `machine onexit: <scripts>` and `state_files: <names>` (the `state_files:` names in name order, [State](machines.md#state)), then `end note`. Omit empty lines and omit the note if all three are empty.
-- For each state with `onentry`, `onexit` or a decision invoke, in name order: `note right of <state>` with, in this order and only when present, `check: <condition>` (as `<subject> <name> <op> <value>`, e.g. `visits implement less_than data.max_rounds`, `data file matches '<regex>'`, `confidence big_model at_least 0.4`, or `output read_text matches '<regex>'`), `model: <router machine>` plus `, min_confidence <n>`, `machine: <name>`, `reply: <notify script>`, `onentry: <scripts>` and `onexit: <scripts>`, then `end note`.
+- For each state with `onentry`, `onexit`, a decision invoke, a list of `attempts` or a `backoff`, in name order: `note right of <state>` with, in this order and only when present, `check: <condition>` (as `<subject> <name> <op> <value>`, e.g. `visits implement less_than data.max_rounds`, `data file matches '<regex>'`, `confidence big_model at_least 0.4`, or `output read_text matches '<regex>'`), `model: <router machine>` plus `, min_confidence <n>`, `machine: <name>`, `reply: <notify script>`, `attempts: <values>` (a list's, joined by ` → `), `backoff: <initial> × <factor>` plus `, at most <max>` (e.g. `backoff: 30s × 2, at most 10m`), `onentry: <scripts>` and `onexit: <scripts>`, then `end note`.
 
 Labels are the event name plus these suffixes, in this order:
 

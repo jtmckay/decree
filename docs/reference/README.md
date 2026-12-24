@@ -85,9 +85,10 @@ Each building block has its own directory in `.decree/`:
     events.jsonl                    # one JSON line per event: the run's record and its telemetry (runs.md)
     traces.jsonl                    # one OTLP/JSON span per line, as each span ends (observability.md, Traces)
     0001-<state>-<script>.log       # stdout+stderr of each script execution, numbered in run order
-    .lock                           # pid of the process stepping this run (messages.md, Run lock)
+    .lock                           # held with flock by the process stepping this run (messages.md, Run lock)
     .running                        # the script running now: pid, state, phase, script, started_at, log (scripts.md)
     .event                          # the running invoke's DECREE_EVENT_FILE, deleted once read (scripts.md)
+    dismissed.json                  # written by `decree dismiss`: when, and the note (cli.md, Dismiss)
     hold                            # written by a script (keep): the run's attention file holds its machine's group (cli.md, Attention)
   plugins/<machine name>.md         # committed: any of a machine, its scripts, cron files, state and order seeds as one file, installed by `decree install` into machines/<name>/ (plugins.md)
   machines/<machine name>/          # one folder per machine, holding everything it owns
@@ -103,7 +104,7 @@ Each building block has its own directory in `.decree/`:
   .env                              # optional, never committed: KEY=value variables every script gets, secrets included (scripts.md, .env files)
   .env.<name>                       # optional, never committed: a machine's `env_file`, for that machine's scripts only
   .env.example                      # optional, committed: the template people copy to .env; decree never reads it
-  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps cache/plugins/ there, its record of each plugin install (plugins.md), cache/slots/, the concurrency locks, and cache/queues/, the queue locks (machines.md), and cache/daemon.lock, the lock that decides which daemon owns daemon.sock (socket.md)
+  cache/                            # optional, never committed: project-wide files no machine owns, such as a test tool's browsers; decree keeps cache/plugins/ there, its record of each plugin install (plugins.md), cache/slots/, the concurrency locks, cache/queues/, the queue locks (machines.md), cache/daemons/, which machines each running daemon runs (cli.md, Several processes), and cache/daemon.lock, the lock that decides which daemon owns daemon.sock (socket.md)
   archive/<name>/<time>.md          # written by `decree install`, never committed (its own .gitignore is `*`): what an install replaced, an installed copy edited in place (exported as a plugin file) or a plugin file, which `decree install <file>` restores (plugins.md)
   process.log                       # what `daemon` prints as runs go, its last 2 MiB, even with --quiet (cli.md, Output)
   daemon.sock                       # the socket a running daemon listens on, removed when it exits; never committed (socket.md)
@@ -124,7 +125,7 @@ A project is machines, scripts and messages; there is no configuration file for 
 | --- | --- |
 | Router for `model` | A `model` with no `router:` uses the machine named `decree_router` ([Model](runs.md#model)), the official plugin `decree install decree_router` adds. |
 | Default machine | None: every message names its machine with `machine:`. `decree emit`, cron files and `decree init`'s examples always do. |
-| Retries | `attempts` in the script invoke, a number or a list of values; default 1 (no retry), as a Step Functions task without `Retry`. |
+| Retries | `attempts` in the script invoke, a number or a list of values; default 1 (no retry), as a Step Functions task without `Retry`; `backoff` beside it waits between them ([Two kinds of retry](machines.md#two-kinds-of-retry)). |
 | Emit depth | `max_depth`, 10 unless `DECREE_MAX_DEPTH` sets it, from the shell or `.decree/.env` ([Environment](cli.md#environment)). |
 | Log size | Each script log is capped at 2 MiB (2097152 bytes). |
 | Sharing across projects | A plugin: one file, `plugins/<name>.md`, that holds a machine and its scripts folder ([plugins.md](plugins.md)). |
@@ -144,7 +145,7 @@ Every file decree reads or writes, and every document a command prints with `--f
 | `attention.schema.json` | The frontmatter of a file decree writes in `.decree/attention/`, for a run that needs a person. A `.md` file there that does not match it holds the queue. | [cli.md](cli.md#attention) |
 | `plugin.schema.json` | The frontmatter of a plugin, `plugins/<name>.md`. | [plugins.md](plugins.md) |
 | `reply.schema.json` | The general shape of a router's `reply.json`. The `reply_schema` in each request stays the exact schema for that request. | [runs.md](runs.md#model) |
-| `cli/<command>.schema.json` | The document `decree <command> --format json` prints, for `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `pause` and `resume` (one file, `pause`), `graph`, `upgrade`, and `install`, `list` and `export` (one file, `plugin`). `status`'s `events` refer to `events.schema.json`. | [cli.md](cli.md#machine-readable-output) |
+| `cli/<command>.schema.json` | The document `decree <command> --format json` prints, for `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `dismiss`, `pause` and `resume` (one file, `pause`), `graph`, `upgrade`, and `install`, `list` and `export` (one file, `plugin`). `status`'s `events` refer to `events.schema.json`. | [cli.md](cli.md#machine-readable-output) |
 
 Beside them, `schema/v1/openrpc.json` describes the daemon socket's methods in OpenRPC ([socket.md](socket.md)); it describes no file, so `decree install` does not copy it.
 

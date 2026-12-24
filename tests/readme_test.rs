@@ -42,6 +42,7 @@ const COMMANDS: &[&str] = &[
     "decree tail",
     "decree retry",
     "decree cancel",
+    "decree dismiss",
     "decree reply",
     "decree pause",
     "decree resume",
