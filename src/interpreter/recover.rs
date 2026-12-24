@@ -21,7 +21,7 @@ use crate::message::{
 use crate::open;
 use crate::runtime::{Running, RUNNING_FILE};
 
-/// How long `lock_settled` waits for a run whose log says it ended or waits.
+/// How long `settle` waits for a run whose log says it ended or waits.
 const SETTLE: Duration = Duration::from_secs(1);
 
 /// What `recover` found (docs/reference/messages.md, Run status).
@@ -339,20 +339,40 @@ impl Context {
     }
 
     /// The lock of run `run_id`, for a command that acts on a run no process is stepping, or
-    /// `None` while one is. A run's last event is in its log a moment before its process lets
-    /// go of the lock, so whoever reads `run_finished` or `waiting` and acts on it at once
-    /// would find the run `active`: such a run is given up to a second to be let go.
+    /// `None` while one is (`settle`).
     pub fn lock_settled(&self, run_id: &str) -> Result<Option<RunLock>, InterpreterError> {
         let run_dir = self.runs_dir().join(run_id);
-        let lock_path = run_dir.join(LOCK_FILE);
+        self.settle(&run_dir, || RunLock::acquire(&run_dir))
+    }
+
+    /// Whether a process is stepping run `run_id`, for a command that only reads (`settle`).
+    pub fn held_settled(&self, run_id: &str) -> Result<bool, InterpreterError> {
+        let run_dir = self.runs_dir().join(run_id);
+        let free = self.settle(&run_dir, || {
+            Ok((!matches!(lock_state(&run_dir)?, LockState::Live(_))).then_some(()))
+        })?;
+        Ok(free.is_none())
+    }
+
+    /// `free()` once it finds the run's lock free, or `None` while a process steps the run. A
+    /// run's last event is in its log a moment before its process lets go of the lock, so
+    /// whoever reads `run_finished` or `waiting` and acts on it at once would find the run
+    /// `active`: such a run is given up to a second to be let go.
+    fn settle<T>(
+        &self,
+        run_dir: &Path,
+        free: impl Fn() -> std::io::Result<Option<T>>,
+    ) -> Result<Option<T>, InterpreterError> {
         let give_up = Instant::now() + SETTLE;
         loop {
-            if let Some(lock) = RunLock::acquire(&run_dir).map_err(io_err(&lock_path))? {
-                return Ok(Some(lock));
+            if let Some(found) = free().map_err(io_err(&run_dir.join(LOCK_FILE)))? {
+                return Ok(Some(found));
             }
-            let last = last_event(&run_dir).map_err(io_err(&run_dir.join(EVENTS_FILE)))?;
-            let settled =
-                last.is_some_and(|e| is_type(&e, "run_finished") || is_type(&e, "waiting"));
+            // A log that cannot be read is for the caller to report.
+            let settled = last_event(run_dir)
+                .ok()
+                .flatten()
+                .is_some_and(|e| is_type(&e, "run_finished") || is_type(&e, "waiting"));
             if !settled || Instant::now() >= give_up {
                 return Ok(None);
             }

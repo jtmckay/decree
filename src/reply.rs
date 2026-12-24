@@ -16,7 +16,7 @@ use crate::events::{
 use crate::interpreter::recover::{run_status, RunStatus};
 use crate::interpreter::{io_err, Context, InterpreterError};
 use crate::layout::RECEIVED_DIR;
-use crate::message::{self, lock_state, LockState, Message, RunLock, LOCK_FILE};
+use crate::message::{self, Message, RunLock, LOCK_FILE};
 
 /// The wait a reply answers: a run whose status is `waiting` for a reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,11 +104,7 @@ fn find_wait(
     let run_dir = runs_dir.join(run_id);
     // The lock before the log: a delivery appends `received` before it releases the lock,
     // so a run seen unlocked here shows any delivery that held it.
-    let alive = !locked
-        && matches!(
-            lock_state(&run_dir).map_err(io_err(&run_dir.join(LOCK_FILE)))?,
-            LockState::Live(_)
-        );
+    let alive = !locked && ctx.held_settled(run_id)?;
     let events = match ctx.events(run_id) {
         Ok(events) => events,
         Err(e) => return Ok(Err(format!("run {run_id} cannot be read: {e}"))),

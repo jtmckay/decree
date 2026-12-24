@@ -584,3 +584,27 @@ fn a_finished_run_whose_lock_is_about_to_drop_is_retried() {
     let out = decree(&p, &["retry", id]).assert().failure();
     assert!(stderr(out.get_output()).contains("is active"));
 }
+
+/// The same for a reply to a run that has just started to wait.
+#[test]
+fn a_waiting_run_whose_lock_is_about_to_drop_takes_a_reply() {
+    let p = Project::new();
+    p.write("inbox/a.md", "---\nmachine: ask\n---\n");
+    p.process().assert().success();
+    let run = fs::read_dir(p.tmp.path().join(".decree/runs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let id = run.file_name().into_string().unwrap();
+    assert_eq!(p.events(&id).last().unwrap()["type"], "waiting");
+    let holder = common::hold_lock(&p.run_dir(&id).join(".lock"), "1 0");
+    let letting_go = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(holder);
+    });
+    decree(&p, &["reply", &id, "approve"]).assert().success();
+    letting_go.join().unwrap();
+    p.process().assert().success();
+    assert_eq!(last_state(&p.events(&id)), "done");
+}
