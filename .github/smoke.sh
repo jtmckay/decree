@@ -1,6 +1,6 @@
 #!/bin/sh
 # Try a decree binary in an empty project: smoke.sh <absolute path to decree>. The release
-# workflow runs it on each kind of machine it publishes a binary for.
+# workflow runs it on each binary its machines can run: all but the Apple silicon one.
 set -eu
 decree=$1
 dir=$(mktemp -d)

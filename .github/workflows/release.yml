@@ -2,8 +2,10 @@ name: Release
 
 # A pushed `v*` tag becomes a GitHub release with a binary for Linux (static) and macOS, x86-64
 # and ARM, the sha256 of each, and install.sh. A tag with a `-` (v0.5.0-beta.12) is a
-# prerelease; install.sh still finds it. Every binary is built and tried on a machine of its
-# own kind, and none is published unless all of them work. Started by hand (`gh workflow run
+# prerelease; install.sh still finds it. Every binary but one is built and tried on a machine
+# of its own kind, and none is published unless every build passes. The Apple silicon one is
+# built on an Intel Mac, which cannot run it, because GitHub had no Apple silicon machine to
+# give (docs/decisions.md, D117): it is `untried`. Started by hand (`gh workflow run
 # release.yml`), it builds and tries them, and publishes nothing.
 on:
   push:
@@ -21,7 +23,7 @@ jobs:
           - { asset: decree-x86_64-linux, target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
           - { asset: decree-aarch64-linux, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
           - { asset: decree-x86_64-macos, target: x86_64-apple-darwin, runner: macos-15-intel }
-          - { asset: decree-aarch64-macos, target: aarch64-apple-darwin, runner: macos-latest }
+          - { asset: decree-aarch64-macos, target: aarch64-apple-darwin, runner: macos-15-intel, untried: true }
     runs-on: ${{ matrix.runner }}
     env:
       ASSET: ${{ matrix.asset }}
@@ -38,13 +40,20 @@ jobs:
           if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
           ${sum} "${ASSET}" > "${ASSET}.sha256"
       - name: The binary is the tag's version
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !matrix.untried
         env:
           TAG: ${{ github.ref_name }}
         run: |
           [ "$("./${ASSET}" --version)" = "decree ${TAG#v}" ] || { echo "Cargo.toml version is not ${TAG}" >&2; exit 1; }
       - name: Try the binary
+        if: ${{ !matrix.untried }}
         run: .github/smoke.sh "${PWD}/${ASSET}"
+      # What can be checked without running it: Apple silicon runs only signed arm64 code.
+      - name: The untried binary is signed arm64 code
+        if: matrix.untried
+        run: |
+          [ "$(lipo -archs "${ASSET}")" = arm64 ] || { lipo -archs "${ASSET}" >&2; exit 1; }
+          codesign --verify --verbose "${ASSET}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}

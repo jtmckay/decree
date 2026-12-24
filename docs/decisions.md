@@ -1085,12 +1085,12 @@ This supersedes [D87](#d87-what-can-be-leased-is-the-projects-and-the-registry-s
 
 **Consequences.** Two commands more. The quick start is `init`, `new`, `run`; the queue comes after, when there is something to queue.
 
-## D117: A release has a binary for macOS and ARM, tried on each
+## D117: A release has a binary for macOS and ARM
 
 **Context.** A release had one binary, for Linux on x86-64, and `install.sh` told everyone else to build decree with cargo, which needs a Rust toolchain. The default plugins' scripts used `sha256sum`, GNU `date -d` and bash 5's `EPOCHREALTIME`, which macOS does not have, so even a decree built there could not run an order file. Prior art: the release assets of ripgrep, `gh` and uv, each with one binary per system and architecture and a checksum beside it.
 
-**Decision.** `.github/workflows/release.yml` builds four, `decree-<x86_64|aarch64>-<linux|macos>`, each on a GitHub runner of its own kind rather than cross-compiled, so each can be run before it is published: `.github/smoke.sh` makes a project, runs a machine and an order file, and checks it. Nothing is published unless all four pass. The workflow can also be started by hand, which publishes nothing. `install.sh` picks the asset from `uname`.
+**Decision.** `.github/workflows/release.yml` builds four, `decree-<x86_64|aarch64>-<linux|macos>`, three of them on a GitHub runner of their own kind, so each can be run before it is published: `.github/smoke.sh` makes a project, runs a machine and an order file, and checks it. The fourth, `decree-aarch64-macos`, is cross-compiled on an Intel Mac and never run: for 0.6.4 GitHub gave none of its Apple silicon runners to the job, in three attempts, and a release that waits for one may never come out. The workflow marks it `untried` and checks only that it is signed arm64 code. Nothing is published unless all four builds pass. The workflow can also be started by hand, which publishes nothing. `install.sh` picks the asset from `uname`.
 
 The default plugins (`decree_ai`, `decree_order`, `decree_prune`, `decree_skill`) run with what macOS ships, bash 3.2 included, and `jq`. The others may need more, which each says: `decree_lease` needs `flock` and `timeout`, and `decree_comfy`, `decree_infra`, `decree_lease` and `decree_registry` a newer bash.
 
-**Consequences.** A release takes four builds. The macOS binaries are not signed or notarized: `curl` sets no quarantine flag, so one that `install.sh` installs runs, but one downloaded with a browser is stopped by Gatekeeper. A runner GitHub retires, as it will the Intel Macs, needs a line changed in the workflow.
+**Consequences.** A release takes four builds. A fault that shows only on Apple silicon reaches a release, and the changelog says that binary is untested. When GitHub has the runners again, `runner: macos-latest` without `untried` tries it as the others are. The macOS binaries are not signed or notarized: `curl` sets no quarantine flag, so one that `install.sh` installs runs, but one downloaded with a browser is stopped by Gatekeeper. A runner GitHub retires, as it will the Intel Macs, needs a line changed in the workflow.
