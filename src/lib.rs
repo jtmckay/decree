@@ -64,6 +64,18 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
         Command::Init { ai, permissions } => commands::init::run(ai, permissions),
         Command::Help => commands::help(),
         Command::Upgrade { yes, format } => commands::upgrade::run(yes, format),
+        Command::New { name, format } => commands::new::run(&root()?, &name, format),
+        Command::Run {
+            machine,
+            text,
+            params,
+        } => {
+            // As for `daemon`, below.
+            if let Some(code) = reaper::split()? {
+                std::process::exit(code);
+            }
+            commands::run::run(&root()?, &machine, text.as_deref(), &params)
+        }
         Command::Check { format } => commands::check::run(&root()?, format),
         Command::Graph { format } => commands::graph::run(&root()?, format),
         Command::Emit {

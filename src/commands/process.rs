@@ -70,7 +70,7 @@ pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), Decr
         );
         pipeline.drain_with_timers()
     });
-    print_waiting(&pipeline.ctx, &pipeline.filter)?;
+    pipeline.print_waiting()?;
     let failed = pipeline.take_failed();
     let errored = pipeline.take_errored();
     print_failed(&failed);
@@ -152,6 +152,8 @@ pub(crate) struct Pipeline {
     lost: HashSet<String>,
     /// The machines this process runs (`--machine`, `--exclude-machine`).
     filter: MachineFilter,
+    /// The one message, and the run it becomes, this process works on (`hold_to`).
+    only: Option<String>,
     /// Put before each failed run's report: `daemon --once` prints none, `daemon` its name.
     prefix: &'static str,
     /// Runs that ended in `failed` since the last `take_failed`.
@@ -250,6 +252,7 @@ impl Pipeline {
             project: Arc::new(project),
             lost: HashSet::new(),
             filter,
+            only: None,
             prefix,
             failed: Vec::new(),
             errored: Vec::new(),
@@ -289,9 +292,45 @@ impl Pipeline {
         &self.ctx.machines
     }
 
-    /// Whether this process runs run `id`: its root run's machine is one it runs.
+    /// Work on message `id` alone, with its run, its child runs and the replies to them
+    /// (`decree run`): everything else is left for a daemon.
+    pub(crate) fn hold_to(&mut self, id: &str) {
+        self.only = Some(id.to_string());
+    }
+
+    /// Whether this process runs run `id`: its root run's machine is one it runs, and its root
+    /// run the one it is held to, if it is.
     fn owns(&self, id: &str) -> bool {
-        owns(&self.ctx, &self.filter, id)
+        match &self.only {
+            None => owns(&self.ctx, &self.filter, id),
+            Some(only) => self.is_only(only, id),
+        }
+    }
+
+    fn is_only(&self, only: &str, id: &str) -> bool {
+        filter::root(&self.ctx.runs_dir(), id).is_some_and(|(root, _)| root == only)
+    }
+
+    /// Whether `inbox/<file>` is this process's to take.
+    fn takes(&self, inbox: &Path, file: &str) -> bool {
+        let runs_dir = self.ctx.runs_dir();
+        match &self.only {
+            None if self.filter.is_all() => true,
+            None => self
+                .filter
+                .runs(inbox_machine(&runs_dir, inbox, file).as_deref()),
+            Some(only) if file.strip_suffix(".md") == Some(only) => true,
+            Some(only) => Message::read(&inbox.join(file))
+                .ok()
+                .and_then(|m| reply::target_run(&runs_dir, m.text("to")?))
+                .is_some_and(|run| self.is_only(only, &run)),
+        }
+    }
+
+    /// Print every run of this process's that waits for a reply, with the commands that answer
+    /// it.
+    pub(crate) fn print_waiting(&self) -> Result<(), DecreeError> {
+        print_waiting(&self.ctx, |id| self.owns(id))
     }
 
     /// Whether this process may step run `id` now: it runs it, and no file in
@@ -631,8 +670,7 @@ impl Pipeline {
             if self.lost.contains(&file) || !message::is_queued(&decree_dir, &file) {
                 continue;
             }
-            let machine = inbox_machine(&self.ctx.runs_dir(), &inbox, &file);
-            if !self.filter.is_all() && !self.filter.runs(machine.as_deref()) {
+            if !self.takes(&inbox, &file) {
                 continue;
             }
             let Ok(message) = Message::read(&inbox.join(&file)) else {
@@ -1126,9 +1164,9 @@ fn reject(
 /// Print every waiting run of the machines `filter` runs: its question (the state's
 /// `description`), its wait id and options, and a `decree reply` command for each option
 /// (docs/reference/messages.md, Replies).
-fn print_waiting(ctx: &Context, filter: &MachineFilter) -> Result<(), DecreeError> {
+fn print_waiting(ctx: &Context, owns: impl Fn(&str) -> bool) -> Result<(), DecreeError> {
     for id in open::runs(ctx)? {
-        if !owns(ctx, filter, &id) {
+        if !owns(&id) {
             continue;
         }
         let Ok(events) = ctx.events(&id) else {

@@ -5,19 +5,16 @@ A message says what to do, a machine says in what order, scripts do the work.
 Install or update:
        curl -fsSL https://raw.githubusercontent.com/jtmckay/decree/main/install.sh | sh
 
-1. Set up a project, then see the official plugins and add one:
+1. Set up a project:
        decree init
-       decree list
-       decree install decree_develop_rust
 
-2. Write a script (chmod +x it):
-       `.decree/machines/hello/scripts/greet.sh`
-   Exit 0 is the event `done`; anything else is `error`.
+2. Write a machine and its script, both working as they are:
+       decree new hello
 
-3. Write a machine that runs it:
-       `.decree/machines/hello/machine.yml`
+3. Run it, then edit it and run it again:
+       decree run hello "Say hi"
 
-4. Write a message for that machine:
+4. Or queue a message, as a program does, and run the queue:
        `.decree/inbox/hello.md`
 
 5. Some more commands:
@@ -27,4 +24,5 @@ Install or update:
        decree daemon         keep running, with cron: once the system is built
        decree status         what ran, and what needs you
        decree tail           follow runs' output as they go
+       decree list           official plugins, for whole jobs: decree install <name>
        decree help           or https://github.com/jtmckay/decree#readme

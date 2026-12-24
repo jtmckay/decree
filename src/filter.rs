@@ -223,6 +223,12 @@ fn names<'a>(lists: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
 /// The machine run `id` belongs to: that of its root run, following `parent` up while a run
 /// is a child (`trigger: invoke`). `None` when a `message.md` on the way cannot be read.
 pub fn owner(runs_dir: &Path, id: &str) -> Option<String> {
+    root(runs_dir, id)?.1.machine().map(String::from)
+}
+
+/// The root run of run `id`, itself unless it is a child run, and its message. `None` when a
+/// message on the way cannot be read.
+pub fn root(runs_dir: &Path, id: &str) -> Option<(String, Message)> {
     let mut id = id.to_string();
     let mut seen = HashSet::new();
     loop {
@@ -232,7 +238,7 @@ pub fn owner(runs_dir: &Path, id: &str) -> Option<String> {
         let message = Message::read(&runs_dir.join(&id).join(MESSAGE_FILE)).ok()?;
         match message.text("parent") {
             Some(parent) if message.text("trigger") == Some("invoke") => id = parent.to_string(),
-            _ => return message.machine().map(String::from),
+            _ => return Some((id, message)),
         }
     }
 }

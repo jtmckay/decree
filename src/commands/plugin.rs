@@ -246,7 +246,7 @@ fn install_set(
 
 /// Draw the machines installed, so their graphs stay current. The plugins are installed
 /// either way: a project whose own machines do not load yet is told, not refused.
-fn redraw(decree_dir: &Path) {
+pub(crate) fn redraw(decree_dir: &Path) {
     let Some(project_root) = decree_dir.parent() else {
         return;
     };

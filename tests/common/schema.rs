@@ -56,6 +56,9 @@ pub const CLI_PAUSE_SCHEMA: &str = include_str!("../../schema/v1/cli/pause.schem
 /// The schema of `decree cancel --format json`.
 pub const CLI_CANCEL_SCHEMA: &str = include_str!("../../schema/v1/cli/cancel.schema.json");
 
+/// The schema of `decree new --format json`.
+pub const CLI_NEW_SCHEMA: &str = include_str!("../../schema/v1/cli/new.schema.json");
+
 /// The schema of `decree dismiss --format json`.
 pub const CLI_DISMISS_SCHEMA: &str = include_str!("../../schema/v1/cli/dismiss.schema.json");
 
@@ -67,13 +70,14 @@ pub const CLI_UPGRADE_SCHEMA: &str = include_str!("../../schema/v1/cli/upgrade.s
 
 /// Every schema `decree install` writes, by its path under `.decree/schema/v1/` without
 /// `.schema.json`.
-pub const ALL: [(&str, &str); 18] = [
+pub const ALL: [(&str, &str); 19] = [
     ("attention", ATTENTION_SCHEMA),
     ("cli/cancel", CLI_CANCEL_SCHEMA),
     ("cli/check", CLI_CHECK_SCHEMA),
     ("cli/dismiss", CLI_DISMISS_SCHEMA),
     ("cli/emit", CLI_EMIT_SCHEMA),
     ("cli/graph", CLI_GRAPH_SCHEMA),
+    ("cli/new", CLI_NEW_SCHEMA),
     ("cli/pause", CLI_PAUSE_SCHEMA),
     ("cli/plugin", CLI_PLUGIN_SCHEMA),
     ("cli/reply", CLI_REPLY_SCHEMA),

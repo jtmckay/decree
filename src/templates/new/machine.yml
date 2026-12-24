@@ -1,0 +1,10 @@
+# Graph: graph.md
+name: {name}
+description: Print what the message asks for. Edit this line to say what the machine does.
+initial: work
+states:
+  work:
+    invoke: work                    # scripts/work.sh
+    transitions: { done: done }     # it exited 0; anything else is `error`, and ends in `failed`
+  done:   { final: true }
+  failed: { final: true }

@@ -4,7 +4,6 @@
 
 use assert_cmd::cargo::cargo_bin_cmd;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -125,62 +124,37 @@ fn step_file(lines: &[String]) -> String {
 }
 
 /// Steps 1 to 5 of the synopsis in an empty directory, as `tests/readme_test.rs` runs the
-/// README: the commands of steps 1 and 5 as written, and the files steps 2 to 4 name, with the
-/// least each needs. The `hello` run ends `done`.
+/// README: the commands as written, and the message step 4 names, with the least it needs.
+/// Its run ends `done`.
 #[test]
 fn synopsis_steps_run_as_written() {
     let steps = steps();
     let dir = TempDir::new().unwrap();
     let decree = |line: &str| {
-        let args: Vec<&str> = line.split_whitespace().skip(1).collect();
+        // Split as a shell does: `"Say hi"` is one argument.
+        let mut args: Vec<String> = Vec::new();
+        for (n, part) in line.split('"').enumerate() {
+            if n % 2 == 1 {
+                args.push(part.to_string());
+            } else {
+                args.extend(part.split_whitespace().map(String::from));
+            }
+        }
+        let args: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
         let (code, stdout, stderr) = run(dir.path(), &args);
         assert_eq!(code, 0, "`{line}` failed:\n{stdout}\n{stderr}");
+        stdout
     };
 
-    // 1. Set up a project, list the official plugins and add one.
-    assert_eq!(
-        steps[&1],
-        [
-            "decree init",
-            "decree list",
-            "decree install decree_develop_rust"
-        ]
-    );
-    for line in &steps[&1] {
-        decree(line);
-    }
-    assert!(dir
-        .path()
-        .join(".decree/plugins/decree_develop_rust.md")
-        .is_file());
-
-    // 2. A script: exit 0 is `done`.
-    let script = step_file(&steps[&2]);
-    let path = dir.path().join(&script);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, "#!/usr/bin/env bash\necho hello\n").unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    let script_name = Path::new(&script).file_stem().unwrap().to_str().unwrap();
-
-    // 3. A machine that runs it.
-    let machine = step_file(&steps[&3]);
-    // `.decree/machines/<name>/machine.yml`: the folder names the machine.
-    let machine_name = Path::new(&machine)
-        .parent()
-        .and_then(|d| d.file_name())
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert_eq!(machine_name, "hello");
-    fs::write(
-        dir.path().join(&machine),
-        format!(
-            "name: {machine_name}\ndescription: Greet, then finish.\ninitial: greet\nstates:\n  \
-             greet:\n    invoke: {script_name}\n    transitions: {{ done: done }}\n  \
-             done: {{ final: true }}\n  failed: {{ final: true }}\n"
-        ),
-    )
-    .unwrap();
+    // 1 to 3. Set up a project, write a machine, and run it.
+    assert_eq!(steps[&1], ["decree init"]);
+    assert_eq!(steps[&2], ["decree new hello"]);
+    assert_eq!(steps[&3], ["decree run hello \"Say hi\""]);
+    let machine_name = "hello";
+    decree(&steps[&1][0]);
+    decree(&steps[&2][0]);
+    let ran = decree(&steps[&3][0]);
+    assert!(ran.contains("hello: Say hi\n"), "{ran}");
 
     // 4. A message for that machine.
     let message = step_file(&steps[&4]);

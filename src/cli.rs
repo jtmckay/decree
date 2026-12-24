@@ -25,13 +25,36 @@ pub struct Cli {
 pub enum Command {
     /// Initialize project (refuses to touch an existing .decree/)
     Init {
-        /// AI backend whose skill init writes, and AI_CLI in .env.example [default: first found on PATH, else opencode]
+        /// AI backend whose skill init writes, and AI_CLI in .env.example [default: the first found on PATH, else none]
         #[arg(long, value_enum)]
         ai: Option<AiBackend>,
 
         /// Write the backend's default permissions file
         #[arg(long)]
         permissions: bool,
+    },
+
+    /// Write a working starter machine and its script, .decree/machines/<name>/, to edit
+    New {
+        /// The machine's name: a-z, then a-z, 0-9 and _
+        name: String,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t)]
+        format: Format,
+    },
+
+    /// Queue a message and see its run through here: its output, and, on a terminal, each question it waits on
+    Run {
+        /// Machine to run
+        machine: String,
+
+        /// The message's body, or - to read a body or a whole message from stdin [default: empty]
+        text: Option<String>,
+
+        /// Sets the machine's data for this run (repeatable)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
     },
 
     /// Validate machines and pending messages; prints one line per error

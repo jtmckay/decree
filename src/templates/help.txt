@@ -20,7 +20,16 @@ Commands:
                               decree_order, decree_prune and decree_skill,
                               and list the others; --ai
                               (claude, copilot or opencode) sets AI_CLI in
-                              .env.example. claude and copilot get the skill
+                              .env.example. claude and copilot get the skill;
+                              no AI CLI is needed
+  decree new NAME             Write a machine and a script that work as they
+                              are, in .decree/machines/NAME/, to edit
+  decree run MACHINE [TEXT] [--param K=V]...
+                              Queue a message whose body is TEXT (- reads it
+                              from stdin) and see its run through here, asking
+                              you when it waits for a reply. Exits 1 if it
+                              ends in failed. For trying a machine by hand:
+                              everything else uses decree emit
   decree check                Validate machines and pending messages
                               (--format sarif: a SARIF 2.1.0 log for code
                               scanning)
@@ -112,8 +121,9 @@ Commands:
   decree --version            Print the version
 
   --format json on check, status, emit, reply, retry, cancel, pause,
-  resume, graph, upgrade, install, list and export prints one JSON document
-  instead of text, described by .decree/schema/v1/cli/<command>.schema.json
+  resume, graph, new, upgrade, install, list and export prints one JSON
+  document instead of text, described by
+  .decree/schema/v1/cli/<command>.schema.json
   (install, list and export: cli/plugin.schema.json; pause and resume:
   cli/pause.schema.json); exit codes stay the same.
 
@@ -234,10 +244,13 @@ Cron (.decree/machines/<machine>/cron/<name>.md, run by `decree daemon`):
 
 Getting started:
   1. decree init                  Set up the project
-     decree install decree_develop_rust   Add an official plugin (decree list)
-  2. Write .decree/machines/<name>/order/01-<what>.md (decree_order runs it)
-  3. decree check                 Validate machines and queued messages
-  4. decree daemon --once         Run it; `decree status` shows what happened
+  2. decree new hello             Write a machine and its script, to edit
+  3. decree run hello "Say hi"    Run it, and see what it does
+  4. decree emit                  Queue work, or write order files in
+                                  .decree/machines/<name>/order/
+  5. decree daemon --once         Run what is queued; decree status shows
+                                  what happened
+  Official plugins do whole jobs: decree list, decree install <name>
 
 More: README.md, docs/routers.md (router machines for other models) and
 docs/services.md (model servers and other long-running services), at

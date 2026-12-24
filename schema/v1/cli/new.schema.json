@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/cli/new.schema.json",
+  "title": "decree new --format json",
+  "description": "What `decree new <name> --format json` prints on stdout: the machine it wrote and its files. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
+  "type": "object",
+  "required": [
+    "machine",
+    "files"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "machine": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$",
+      "description": "The machine's name, as messages give it in `machine`."
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "description": "A file, relative to the project root."
+      },
+      "description": "The files written, to edit: the machine, then its script."
+    }
+  },
+  "examples": [
+    {
+      "machine": "backup",
+      "files": [
+        ".decree/machines/backup/machine.yml",
+        ".decree/machines/backup/scripts/work.sh"
+      ]
+    }
+  ]
+}

@@ -1070,3 +1070,27 @@ This supersedes [D87](#d87-what-can-be-leased-is-the-projects-and-the-registry-s
 - **`decree retry` undoes it**: if the run fails again, that is a new failure and needs a person again.
 
 **Consequences.** `decree status` tells failures nobody has looked at from those somebody has. Nothing is deleted; `decree_prune` deletes the folder by age as before.
+
+## D116: decree new and decree run, a first machine in two commands
+
+**Context.** The shortest way to a first run was five steps: write a script, make it executable, write a machine, pipe a message into `decree emit`, run `decree daemon --once`; and with an approval in it, copy a wait id into `decree reply` and run the queue again. Each step is there for unattended work, where whoever queues, runs and answers are different programs or people; a person trying a machine is all three. [D94](#d94-no-decree-schema-no-daemon---once---dry-run) records that the project's owner asked for fewer commands, each one expected. The owner was told that these two go the other way, and chose them. Prior art: `cargo new`, whose project runs before it is edited, and `rails new`; `docker run`, which creates, starts and follows in one command what `docker create`, `start` and `logs` do apart; `gh run watch`; and `terraform apply`, which asks in the terminal and goes on with the answer.
+
+**Decision.** `decree new <name>` writes a machine and a script that work ([New](reference/cli.md#new)), and `decree run <machine> [<text>]` queues one message and sees its run through, asking in the terminal ([Run](reference/cli.md#run)).
+
+- **`run` adds no way to run.** It queues with `emit`'s writer, steps with the daemon's pipeline held to one run, or follows the daemon that has the machine, and answers with `reply`'s writer, so the record is the same as if each had been a command.
+- **One run, not the queue.** Someone trying a machine did not ask for what else is queued to run. What the run itself queues is left too, and said.
+- **It does not register as a daemon.** [D110](#d110-locks-are-held-by-flock-and-one-daemon-runs-each-machine) lets one daemon run each machine so that neither takes the other's work; `run` takes only its own message.
+- **No terminal, no question.** It then ends as `decree daemon --once` does, with the commands that answer. Waiting for input nobody can give would hang a CI job.
+- **`new` has no templates and no options.** A second shape would be a choice to make before the first run. The [examples](../examples/) and the official plugins are the next step.
+
+**Consequences.** Two commands more. The quick start is `init`, `new`, `run`; the queue comes after, when there is something to queue.
+
+## D117: A release has a binary for macOS and ARM, tried on each
+
+**Context.** A release had one binary, for Linux on x86-64, and `install.sh` told everyone else to build decree with cargo, which needs a Rust toolchain. The default plugins' scripts used `sha256sum`, GNU `date -d` and bash 5's `EPOCHREALTIME`, which macOS does not have, so even a decree built there could not run an order file. Prior art: the release assets of ripgrep, `gh` and uv, each with one binary per system and architecture and a checksum beside it.
+
+**Decision.** `.github/workflows/release.yml` builds four, `decree-<x86_64|aarch64>-<linux|macos>`, each on a GitHub runner of its own kind rather than cross-compiled, so each can be run before it is published: `.github/smoke.sh` makes a project, runs a machine and an order file, and checks it. Nothing is published unless all four pass. The workflow can also be started by hand, which publishes nothing. `install.sh` picks the asset from `uname`.
+
+The default plugins (`decree_ai`, `decree_order`, `decree_prune`, `decree_skill`) run with what macOS ships, bash 3.2 included, and `jq`. The others may need more, which each says: `decree_lease` needs `flock` and `timeout`, and `decree_comfy`, `decree_infra`, `decree_lease` and `decree_registry` a newer bash.
+
+**Consequences.** A release takes four builds. The macOS binaries are not signed or notarized: `curl` sets no quarantine flag, so one that `install.sh` installs runs, but one downloaded with a browser is stopped by Gatekeeper. A runner GitHub retires, as it will the Intel Macs, needs a line changed in the workflow.
