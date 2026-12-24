@@ -30,15 +30,17 @@ use serde_json::{json, Value};
 
 use crate::cond::{self, CondError};
 use crate::events::{
-    claim_event, current_state, is_transition, is_type, read_events, run_attempt, text, visits,
-    Event, EVENTS_FILE,
+    claim_event, current_state, is_transition, is_type, read_events, run_attempt, text, timestamp,
+    visits, waiting_attempt, Event, EVENTS_FILE,
 };
 use crate::layout::MESSAGE_FILE;
 use crate::layout::{DECREE_DIR, RUNS_DIR};
-use crate::machine::{event_matches, Attempts, DataType, Invoke, LoadedMachine, FAILED};
+use crate::machine::{
+    event_matches, Attempts, DataType, Invoke, LoadedMachine, ScriptInvoke, FAILED,
+};
 use crate::message::{Message, MessageError, RunLock, LOCK_FILE};
 use crate::runtime::{
-    data_env, Executor, InvokeEvent, Phase, RouterFiles, RunInfo, RuntimeError, ScriptRun,
+    self, data_env, Executor, InvokeEvent, Phase, RouterFiles, RunInfo, RuntimeError, ScriptRun,
     ROOT_STATE,
 };
 use decide::{REPLY_FILE, REQUEST_FILE};
@@ -143,6 +145,9 @@ pub enum Outcome {
     /// The run entered this `reply` state, its `notify` script ran, and a `waiting`
     /// event was appended. A reply must name `wait_id` (docs/reference/messages.md, Replies).
     Waiting { state: String, wait_id: String },
+    /// An attempt of this state's script failed, and its `backoff` puts the next off until
+    /// `at`: a `waiting` event was appended. The run continues by itself then.
+    Backoff { state: String, at: DateTime<Utc> },
     /// The run waits in this `machine` or `model` state for child run `child`, which
     /// stopped with `outcome` before finishing: it waits for a reply itself, or was
     /// interrupted. The run continues when the child finishes (docs/reference/runs.md, Sub-machines).
@@ -156,7 +161,7 @@ pub enum Outcome {
 /// What a state's invoke led to (steps 2 and 3).
 enum Invoked {
     Event(Decision),
-    /// The run pauses for a reply.
+    /// The run pauses: for a reply, a child run, or a script's next attempt.
     Wait(Outcome),
 }
 
@@ -353,6 +358,23 @@ impl<'a> Interpreter<'a> {
             return self.enter_from_root(s);
         }
 
+        // A `backoff` has passed: run the script's next attempt.
+        if let Some((attempt, _)) = waiting_attempt(&events) {
+            let Some(Invoke::Script(script)) = invoke else {
+                return Err(not_received("its current state does not run a script"));
+            };
+            // The wait is over: without this, a crash in the attempt would leave the log
+            // saying it still waits, and the attempt would run again.
+            self.append(
+                "received",
+                json!({ "event": "attempt", "attempt": attempt }),
+            )?;
+            return match self.run_script_invoke(s, script, attempt)? {
+                Invoked::Event(decision) => self.step_from(s, Some(decision)),
+                Invoked::Wait(outcome) => Ok(outcome),
+            };
+        }
+
         // Waiting for a child run that has finished: take its result now.
         if last_type == Some("waiting") {
             let child = child.ok_or_else(|| not_received("its last event is not `received`"))?;
@@ -475,24 +497,44 @@ impl<'a> Interpreter<'a> {
         let node = &m.nodes[s];
         match &node.invoke {
             None => Ok(Invoked::Event(Decision::new("done", "exit_code", None))),
-            Some(Invoke::Script(script)) => {
-                let visits = self.visits_of(s)?;
-                let out = self.executor.run_invoke(m, s, script, visits)?;
-                let exit_code = out.execution.exit_code;
-                Ok(Invoked::Event(match out.event {
-                    InvokeEvent::ExitCode(e) => Decision::new(e, "exit_code", exit_code),
-                    InvokeEvent::Script(e) => Decision::new(&e, "script", exit_code),
-                    InvokeEvent::Invalid(e) => Decision {
-                        invalid_event: Some(e),
-                        ..Decision::new("error", "script", exit_code)
-                    },
-                }))
-            }
+            Some(Invoke::Script(script)) => self.run_script_invoke(s, script, 1),
             Some(Invoke::Check(check)) => self.check(s, check).map(Invoked::Event),
             Some(Invoke::Model(c)) => self.ask_model(s, c),
             Some(Invoke::Reply(c)) => self.notify(s, c),
             Some(Invoke::Machine(invoke)) => self.invoke_machine(s, invoke),
         }
+    }
+
+    /// Run state `s`'s script from attempt `attempt`: its event, or, when its `backoff` puts
+    /// the next attempt off, the wait for it.
+    fn run_script_invoke(
+        &mut self,
+        s: usize,
+        script: &ScriptInvoke,
+        attempt: u32,
+    ) -> Result<Invoked, InterpreterError> {
+        let m = self.machine;
+        let visits = self.visits_of(s)?;
+        let out = match self.executor.run_invoke(m, s, script, visits, attempt)? {
+            runtime::Invoked::Ran(out) => out,
+            runtime::Invoked::Later { attempt, at } => {
+                let state = m.nodes[s].id.clone();
+                self.append(
+                    "waiting",
+                    json!({ "state": state, "attempt": attempt, "retry_at": timestamp(at) }),
+                )?;
+                return Ok(Invoked::Wait(Outcome::Backoff { state, at }));
+            }
+        };
+        let exit_code = out.execution.exit_code;
+        Ok(Invoked::Event(match out.event {
+            InvokeEvent::ExitCode(e) => Decision::new(e, "exit_code", exit_code),
+            InvokeEvent::Script(e) => Decision::new(&e, "script", exit_code),
+            InvokeEvent::Invalid(e) => Decision {
+                invalid_event: Some(e),
+                ..Decision::new("error", "script", exit_code)
+            },
+        }))
     }
 
     /// Step 4: the state declaring the transition for the event, its target, and whether

@@ -59,6 +59,8 @@ pub struct DataSpec {
     /// JSON Schema `enum`: the only values a `string` entry may take.
     #[serde(rename = "enum")]
     pub allowed: Option<Vec<String>>,
+    /// What the value is for, as JSON Schema's `description`: for whoever sends the message.
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -108,12 +110,13 @@ pub enum Invoke {
     Machine(MachineInvoke),
 }
 
-/// `{ script: { name, attempts?, timeout? } }`, or `{ script: <name> }`.
+/// `{ script: { name, attempts?, backoff?, timeout? } }`, or `{ script: <name> }`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptInvoke {
     pub name: String,
     pub attempts: Option<Attempts>,
+    pub backoff: Option<Backoff>,
     /// A duration (`crate::duration`).
     #[serde(default, deserialize_with = "crate::duration::deserialize_timeout")]
     pub timeout: Option<Duration>,
@@ -189,6 +192,40 @@ impl Attempts {
             Attempts::Count(_) => None,
             Attempts::Values(values) => Some(values),
         }
+    }
+}
+
+/// A script invoke's `backoff` (docs/reference/machines.md, Two kinds of retry): how long the
+/// run waits, holding no slot, before each attempt after the first, as a Step Functions
+/// `Retry`'s `IntervalSeconds`, `BackoffRate` and `MaxDelaySeconds`. V16 checks the values.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Backoff {
+    /// The wait before the second attempt.
+    #[serde(deserialize_with = "crate::duration::deserialize")]
+    pub initial: Duration,
+    /// What each wait after it is the one before times.
+    #[serde(default = "two")]
+    pub factor: f64,
+    /// The longest wait.
+    #[serde(default, deserialize_with = "crate::duration::deserialize_some")]
+    pub max: Option<Duration>,
+}
+
+fn two() -> f64 {
+    2.0
+}
+
+impl Backoff {
+    /// The longest wait there can be, so an instant can always be added to it.
+    const LONGEST: f64 = 999_999_999.0 * 86_400.0;
+
+    /// The wait after `failed` attempts of the visit failed, from 1.
+    pub fn delay(&self, failed: u32) -> Duration {
+        let times = i32::try_from(failed.saturating_sub(1)).unwrap_or(i32::MAX);
+        let secs = self.initial.as_secs_f64() * self.factor.powi(times);
+        let longest = self.max.map_or(Self::LONGEST, |max| max.as_secs_f64());
+        Duration::from_secs_f64(secs.min(longest).max(0.0))
     }
 }
 
@@ -336,6 +373,7 @@ impl<'de> Deserialize<'de> for Invoke {
                 return Ok(Invoke::Script(ScriptInvoke {
                     name,
                     attempts: None,
+                    backoff: None,
                     timeout: None,
                 }))
             }

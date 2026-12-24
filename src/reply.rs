@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
-use crate::events::{first_text, is_type, strings, text, Event, EventLog, EVENTS_FILE};
+use crate::events::{
+    first_text, is_type, strings, text, waiting_attempt, Event, EventLog, EVENTS_FILE,
+};
 use crate::interpreter::recover::{run_status, RunStatus};
 use crate::interpreter::{io_err, Context, InterpreterError};
 use crate::layout::RECEIVED_DIR;
@@ -52,7 +54,8 @@ pub fn check(
 }
 
 /// Whether a reply addressed to run id `to` (not a wait id) may be queued for a run that is
-/// not waiting now but will be: it is `active` or `pending`, and `event` is an option of some
+/// not waiting for one now but will be: it is `active` or `pending`, or its script waits out a
+/// `backoff`, and `event` is an option of some
 /// `reply` state of its machine. Delivery holds it until the run waits (docs/reference/
 /// messages.md, Replies); one the wait then does not take is rejected as any is.
 pub fn check_later(
@@ -65,7 +68,9 @@ pub fn check_later(
         return Ok(Err(format!("`{to}` is not a run id")));
     };
     let (status, events) = ctx.status_of(run_id)?;
-    if !matches!(status, RunStatus::Active | RunStatus::Pending) {
+    if !matches!(status, RunStatus::Active | RunStatus::Pending)
+        && waiting_attempt(&events).is_none()
+    {
         return Ok(Err(format!("run {run_id} is {}", status.as_str())));
     }
     let machine = first_text(&events, "machine").unwrap_or_default();
@@ -126,6 +131,11 @@ fn find_wait(
         return Ok(Err(format!("run {run_id} has no events")));
     };
     let Some(wait_id) = text(last, "wait_id") else {
+        if let Some((attempt, _)) = waiting_attempt(&events) {
+            return Ok(Err(format!(
+                "run {run_id} waits to run attempt {attempt} of its script, not for a reply"
+            )));
+        }
         let child = text(last, "child").unwrap_or("?");
         return Ok(Err(format!(
             "run {run_id} waits for child run {child}, not for a reply"
@@ -318,7 +328,7 @@ pub fn overdue(
 }
 
 /// The earliest `timeout_at` of an open run that `owns` is true for and that waits only on a timer:
-/// a reply wait with `attention: false` and a `timeout` (docs/reference/cli.md, `daemon
+/// a reply wait with `attention: false` and a `timeout`, or a script's `backoff` (docs/reference/cli.md, `daemon
 /// --once`). A wait for a person or a program is no timer: `--once` leaves it for the summary.
 pub fn next_timer(
     ctx: &Context,
@@ -332,6 +342,10 @@ pub fn next_timer(
         let Ok(events) = ctx.events(&id) else {
             continue;
         };
+        if let Some((_, at)) = waiting_attempt(&events) {
+            next = Some(next.map_or(at, |n| n.min(at)));
+            continue;
+        }
         let Some(last) = events.last() else { continue };
         let timer = is_type(last, "waiting")
             && text(last, "wait_id").is_some()

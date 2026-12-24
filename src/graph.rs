@@ -163,6 +163,13 @@ fn notes(m: &LoadedMachine, out: &mut String) {
                 if let Some(values) = script.attempts.as_ref().and_then(Attempts::values) {
                     lines.push(format!("attempts: {}", values.join(" → ")));
                 }
+                if let Some(b) = &script.backoff {
+                    let max = b.max.map_or(String::new(), |max| {
+                        format!(", at most {}", crate::duration::text(max))
+                    });
+                    let initial = crate::duration::text(b.initial);
+                    lines.push(format!("backoff: {initial} × {}{max}", b.factor));
+                }
             }
             None => {}
         }

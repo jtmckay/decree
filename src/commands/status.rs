@@ -29,7 +29,7 @@ use crate::commands::print_json;
 use crate::commands::process::context;
 use crate::cron;
 use crate::error::DecreeError;
-use crate::events::{current_state, strings, text, Event};
+use crate::events::{current_state, strings, text, waiting_attempt, Event};
 use crate::interpreter::recover::RunStatus;
 use crate::interpreter::Context;
 use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR, MESSAGE_FILE, RUNS_DIR};
@@ -249,7 +249,10 @@ impl Row {
             }
             Some(Detail::Wait(last)) => {
                 let child = field(Some(last), "child");
-                if child.is_empty() {
+                if let Some((attempt, _)) = waiting_attempt(std::slice::from_ref(last)) {
+                    out["attempt"] = attempt.into();
+                    out["retry_at"] = field(Some(last), "retry_at").into();
+                } else if child.is_empty() {
                     out["wait_id"] = field(Some(last), "wait_id").into();
                     out["options"] = strings(last, "options").into();
                 } else {
@@ -701,6 +704,14 @@ fn wait_line(last: &Event) -> String {
     if !child.is_empty() {
         return format!("waiting for child run {child}");
     }
+    if let Some((attempt, at)) = waiting_attempt(std::slice::from_ref(last)) {
+        let at = at.with_timezone(&Local);
+        return format!(
+            "attempt {attempt} at {} (in {})",
+            at.format("%Y-%m-%d %H:%M:%S"),
+            countdown(at)
+        );
+    }
     format!(
         "wait id {}, options: {}",
         field(Some(last), "wait_id"),
@@ -832,7 +843,9 @@ fn event_detail(kind: &str, e: &Event) -> String {
         "waiting" => format!("{}: {}", f("state"), wait_line(e)),
         "received" => {
             let child = f("child");
-            if child.is_empty() {
+            if let Some(attempt) = e.get("attempt") {
+                format!("attempt {attempt} begins")
+            } else if child.is_empty() {
                 let mut s = format!("{} for {}", f("event"), f("wait_id"));
                 if !f("file").is_empty() {
                     s.push_str(&format!(" (reply {})", f("file")));

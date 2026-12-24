@@ -18,7 +18,7 @@ use std::time::Duration;
 use crate::commands::check::Project;
 use crate::commands::process::context;
 use crate::error::DecreeError;
-use crate::events::{current_state, first_text, text, waiting_child};
+use crate::events::{current_state, first_text, text, waiting_attempt, waiting_child};
 use crate::interpreter::recover::RunStatus;
 use crate::interpreter::Context;
 use crate::layout::MESSAGE_FILE;
@@ -284,7 +284,7 @@ fn is_live(ctx: &Context, id: &str) -> Result<bool, DecreeError> {
         RunStatus::Active | RunStatus::Pending => true,
         RunStatus::Waiting => match child_of(ctx, id)? {
             Some(child) => is_live(ctx, &child)?,
-            None => false,
+            None => waiting_attempt(&ctx.events(id)?).is_some(),
         },
         RunStatus::Finished | RunStatus::Interrupted => false,
     })

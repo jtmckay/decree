@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::{
     event_matches, is_attempt_value, is_env_file_name, is_event_name, is_ident, is_reserved_event,
-    is_state_name, Attempts, DataType, Edge, Invoke, LoadedMachine, MachineInvoke, FAILED,
+    is_state_name, Attempts, Backoff, DataType, Edge, Invoke, LoadedMachine, MachineInvoke, FAILED,
     ROUTER_MACHINE,
 };
 use crate::cond::{Condition, Operand, Subject, Test};
@@ -721,6 +721,13 @@ impl Validator<'_> {
                     spec.kind.as_str()
                 ));
             }
+            if spec
+                .description
+                .as_ref()
+                .is_some_and(|d| d.trim().is_empty())
+            {
+                problems.push("`description` is empty".to_string());
+            }
             if let Some(allowed) = &spec.allowed {
                 if spec.kind != DataType::String {
                     problems.push(format!(
@@ -868,6 +875,12 @@ impl Validator<'_> {
                 Some(Invoke::Script(script)) => {
                     if let Some(attempts) = &script.attempts {
                         for message in attempts_problems(attempts) {
+                            self.push(at.clone(), message);
+                        }
+                    }
+                    if let Some(backoff) = &script.backoff {
+                        let count = self.m.attempt_count(i);
+                        for message in backoff_problems(backoff, count) {
                             self.push(at.clone(), message);
                         }
                     }
@@ -1125,6 +1138,30 @@ impl Validator<'_> {
         }
         None
     }
+}
+
+/// V16 for a script invoke's `backoff`, whose `attempts` allows `attempts` of them.
+fn backoff_problems(backoff: &Backoff, attempts: u32) -> Vec<String> {
+    let mut problems = Vec::new();
+    if attempts < 2 {
+        problems.push(
+            "backoff: is the wait between attempts, and there is only one: write `attempts` with 2 or more beside it (V16)"
+                .to_string(),
+        );
+    }
+    if backoff.initial.is_zero() {
+        problems.push("backoff: `initial` is 0: write a wait such as 30s (V16)".to_string());
+    }
+    if !(backoff.factor.is_finite() && backoff.factor >= 1.0) {
+        problems.push(format!(
+            "backoff: `factor` {} is not a number of at least 1 (V16)",
+            backoff.factor
+        ));
+    }
+    if backoff.max.is_some_and(|max| max < backoff.initial) {
+        problems.push("backoff: `max` is shorter than `initial` (V16)".to_string());
+    }
+    problems
 }
 
 /// V16 for a script invoke's `attempts`: a positive integer, or a non-empty list of valid values.

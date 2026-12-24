@@ -614,6 +614,15 @@ pub fn waiting_child(events: &[Event]) -> Option<&str> {
         .and_then(|e| text(e, "child"))
 }
 
+/// The attempt a run waits to make, and when, if its last event is the `waiting` of a
+/// `backoff` (docs/reference/machines.md, Two kinds of retry).
+pub fn waiting_attempt(events: &[Event]) -> Option<(u32, DateTime<Utc>)> {
+    let last = events.last().filter(|e| is_type(e, "waiting"))?;
+    let attempt = last.get("attempt")?.as_u64()?;
+    let at = DateTime::parse_from_rfc3339(text(last, "retry_at")?).ok()?;
+    Some((u32::try_from(attempt).ok()?, at.with_timezone(&Utc)))
+}
+
 /// Whether `event`, a run's `run_finished`, says `decree cancel` ended the run.
 pub fn cancelled(event: &Event) -> bool {
     is_type(event, "run_finished") && event.get("cancelled") == Some(&Value::Bool(true))

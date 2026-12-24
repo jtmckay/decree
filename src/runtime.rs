@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::events::{timestamp, EventLog, EVENTS_FILE};
@@ -257,6 +257,28 @@ pub enum InvokeEvent {
     Invalid(String),
 }
 
+/// What `Executor::run_invoke` led to.
+#[derive(Debug)]
+pub enum Invoked {
+    Ran(InvokeOutcome),
+    /// An attempt failed and the invoke's `backoff` puts attempt `attempt` off until `at`.
+    Later {
+        attempt: u32,
+        at: DateTime<Utc>,
+    },
+}
+
+#[cfg(test)]
+impl Invoked {
+    /// The outcome of an invoke that has no `backoff`.
+    fn ran(self) -> InvokeOutcome {
+        match self {
+            Invoked::Ran(outcome) => outcome,
+            later => panic!("{later:?}"),
+        }
+    }
+}
+
 /// The result of a state's invoke, after its attempts.
 #[derive(Debug, Clone)]
 pub struct InvokeOutcome {
@@ -348,21 +370,22 @@ impl Executor {
         &mut self.events
     }
 
-    /// Run `script`, the invoke of `state`, re-running it in place while it fails and
-    /// attempts remain, each with its `attempts` entry, and pick its event. Each failed
-    /// attempt but the last appends a `transition` event with `source: "attempt"`.
+    /// Run `script`, the invoke of `state`, from attempt `attempt` (1 but after a `backoff`),
+    /// re-running it in place while it fails and attempts remain, each with its `attempts`
+    /// entry, and pick its event. Each failed attempt but the last appends a `transition`
+    /// event with `source: "attempt"`; with a `backoff`, the next is then left for later.
     pub fn run_invoke(
         &mut self,
         machine: &LoadedMachine,
         state: usize,
         script: &ScriptInvoke,
         visits: u32,
-    ) -> Result<InvokeOutcome, RuntimeError> {
+        mut attempt: u32,
+    ) -> Result<Invoked, RuntimeError> {
         let node = &machine.nodes[state];
         let attempt_count = machine.attempt_count(state);
         let attempt_values = machine.attempts(state).and_then(Attempts::values);
         let events = machine.accepted_events(state);
-        let mut attempt = 1;
         let execution = loop {
             let execution = self.run_script(&ScriptRun {
                 visits,
@@ -381,6 +404,13 @@ impl Executor {
             attempt += 1;
             let next_value = machine.attempt_value(state, attempt);
             self.append_attempt(&node.id, execution.exit_code, next_value)?;
+            if let Some(backoff) = &script.backoff {
+                let at = chrono::TimeDelta::from_std(backoff.delay(attempt - 1))
+                    .ok()
+                    .and_then(|d| Utc::now().checked_add_signed(d))
+                    .unwrap_or(DateTime::<Utc>::MAX_UTC);
+                return Ok(Invoked::Later { attempt, at });
+            }
         };
         let event = if !execution.succeeded() {
             InvokeEvent::ExitCode("error")
@@ -395,7 +425,7 @@ impl Executor {
                 None => InvokeEvent::ExitCode("done"),
             }
         };
-        Ok(InvokeOutcome { event, execution })
+        Ok(Invoked::Ran(InvokeOutcome { event, execution }))
     }
 
     /// A failed attempt that will be re-run: `error`, with `from` and `to` equal, and the
@@ -991,8 +1021,9 @@ pub(crate) mod executor_tests {
         let s = m.find("s").unwrap();
         project
             .executor()
-            .run_invoke(&m, s, script_of(&m), 1)
+            .run_invoke(&m, s, script_of(&m), 1, 1)
             .unwrap()
+            .ran()
     }
 
     /// Whether `pid` is a live process: it exists and is not a zombie.
@@ -1165,8 +1196,9 @@ pub(crate) mod executor_tests {
         let m = load_machine_text("m", text).unwrap();
         let out = p
             .executor()
-            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1)
-            .unwrap();
+            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1, 1)
+            .unwrap()
+            .ran();
         assert_eq!(out.event, InvokeEvent::Script("pass".to_string()));
     }
 
@@ -1494,8 +1526,9 @@ pub(crate) mod executor_tests {
         )
         .unwrap();
         let out = exec
-            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1)
-            .unwrap();
+            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1, 1)
+            .unwrap()
+            .ran();
         assert_eq!(p.log(&out.execution.log), "METHOD=file OTHER=kept STEPS=\n");
         let out = exec
             .run_script(&ScriptRun::new("print_vars", "s", Phase::OnEntry))
@@ -1509,8 +1542,9 @@ pub(crate) mod executor_tests {
         let m = machine("{ invoke: print_env, transitions: { pass: done, fail: s, done: done } }");
         let out = p
             .executor()
-            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1)
-            .unwrap();
+            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1, 1)
+            .unwrap()
+            .ran();
         let log = p.log(&out.execution.log);
         assert!(log.lines().any(|l| l == "DECREE_EVENTS=fail pass"), "{log}");
     }
@@ -1523,8 +1557,9 @@ pub(crate) mod executor_tests {
         );
         let mut exec = p.executor();
         let out = exec
-            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 4)
-            .unwrap();
+            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 4, 1)
+            .unwrap()
+            .ran();
         let log = p.log(&out.execution.log);
         for line in [
             "DECREE_PHASE=invoke",
@@ -1709,7 +1744,7 @@ pub(crate) mod executor_tests {
         let m = machine("{ invoke: sleep_long, transitions: { done: done } }");
         let err = p
             .executor()
-            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1)
+            .run_invoke(&m, m.find("s").unwrap(), script_of(&m), 1, 1)
             .unwrap_err();
         let signalled = signaller.join().unwrap();
         assert!(

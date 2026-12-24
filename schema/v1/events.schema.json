@@ -374,8 +374,25 @@
       },
       "oneOf": [
         { "$ref": "#/$defs/replyWait" },
-        { "$ref": "#/$defs/childWait" }
+        { "$ref": "#/$defs/childWait" },
+        { "$ref": "#/$defs/attemptWait" }
       ]
+    },
+    "attemptWait": {
+      "title": "attempt wait",
+      "description": "A script's attempt failed, and its `backoff` puts the next off. The run continues by itself at `retry_at`, with a `received` event as the attempt begins.",
+      "required": ["attempt", "retry_at"],
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "The attempt to run next, its DECREE_ATTEMPT."
+        },
+        "retry_at": {
+          "$ref": "#/$defs/timestamp",
+          "description": "When it runs, at the earliest."
+        }
+      }
     },
     "replyWait": {
       "title": "reply wait",
@@ -433,7 +450,8 @@
       "oneOf": [
         { "$ref": "#/$defs/replyReceived" },
         { "$ref": "#/$defs/timeoutReceived" },
-        { "$ref": "#/$defs/childReceived" }
+        { "$ref": "#/$defs/childReceived" },
+        { "$ref": "#/$defs/attemptReceived" }
       ]
     },
     "replyReceived": {
@@ -465,6 +483,19 @@
           "description": "Always `true`."
         },
         "event": { "const": "error", "description": "Always `error`." }
+      }
+    },
+    "attemptReceived": {
+      "title": "attempt received",
+      "description": "The wait of a script's `backoff` is over, and the attempt it put off begins.",
+      "required": ["attempt"],
+      "properties": {
+        "attempt": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "The attempt that begins, the `attempt` of the `waiting` event."
+        },
+        "event": { "const": "attempt", "description": "Always `attempt`." }
       }
     },
     "childReceived": {

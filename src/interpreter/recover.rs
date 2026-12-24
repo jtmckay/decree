@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::{io_err, Context, InterpreterError};
 use crate::events::{
-    current_state, first_text, is_type, last_event, read_events, text, waiting_child, Event,
-    EventLog, EVENTS_FILE,
+    current_state, first_text, is_type, last_event, read_events, text, waiting_attempt,
+    waiting_child, Event, EventLog, EVENTS_FILE,
 };
 use crate::layout::{DECREE_DIR, MESSAGE_FILE};
 use crate::machine::{LoadedMachine, FAILED};
@@ -247,7 +247,9 @@ pub fn run_status(m: &LoadedMachine, events: &[Event], lock_alive: bool) -> RunS
         RunStatus::Active
     } else if last_type == Some("waiting") {
         RunStatus::Waiting
-    } else if last_type == Some("received")
+    } else if (last_type == Some("received")
+        // One that began an attempt: the script it started never ended.
+        && last.is_some_and(|e| !e.contains_key("attempt")))
         || (last_type == Some("transition") && last_source == Some("retry"))
     {
         RunStatus::Pending
@@ -297,9 +299,15 @@ pub fn mirror_state(path: &Path, state: &str) -> Result<(), InterpreterError> {
 
 impl Context {
     /// A run's status (docs/reference/messages.md, Run status), where a run left `waiting` for a child that
-    /// has already finished is `pending` (docs/reference/runs.md, Sub-machines).
+    /// has already finished is `pending` (docs/reference/runs.md, Sub-machines), as is one
+    /// whose script's `backoff` has passed.
     pub fn status(&self, m: &LoadedMachine, events: &[Event], lock_alive: bool) -> RunStatus {
         let status = run_status(m, events, lock_alive);
+        if status == RunStatus::Waiting
+            && waiting_attempt(events).is_some_and(|(_, at)| at <= chrono::Utc::now())
+        {
+            return RunStatus::Pending;
+        }
         let Some(child) = waiting_child(events).filter(|_| status == RunStatus::Waiting) else {
             return status;
         };

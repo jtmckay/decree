@@ -737,6 +737,50 @@ states:
     },
     Case {
         rule: "V14",
+        name: "a description of what a value is for",
+        files: &[(
+            "machines/m/machine.yml",
+            "\
+name: m
+description: Typed data.
+data:
+  strict: { type: bool, default: true, description: Stop at the first problem. }
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+",
+        )],
+        scripts: &[],
+        expected: PASSES,
+    },
+    Case {
+        rule: "V14",
+        name: "an empty description",
+        files: &[(
+            "machines/m/machine.yml",
+            "\
+name: m
+description: Typed data.
+data:
+  strict: { type: bool, default: true, description: \"\" }
+initial: work
+states:
+  work:
+    invoke: work
+    transitions: { done: done }
+  done: { final: true }
+  failed: { final: true }
+",
+        )],
+        scripts: &[],
+        expected: "machines/m/machine.yml: line 4: data `strict`: `description` is empty (V14)\n",
+    },
+    Case {
+        rule: "V14",
         name: "an enum and a number, compared numerically",
         files: &[("machines/m/machine.yml", CHOICES)],
         scripts: &[],

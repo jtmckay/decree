@@ -392,6 +392,10 @@ fn finish(
         Some(Outcome::Waiting { state, .. }) | Some(Outcome::Child { state, .. }) => {
             format!("⏸ {id} waiting in {state} after {took}")
         }
+        Some(Outcome::Backoff { state, at }) => {
+            let at = at.with_timezone(&chrono::Local).format("%H:%M:%S");
+            format!("⏸ {id} failed an attempt in {state} after {took}; the next is at {at}")
+        }
         Some(Outcome::Interrupted(state)) => format!("■ {id} interrupted in {state} after {took}"),
         None => return,
     };

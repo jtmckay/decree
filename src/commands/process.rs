@@ -526,7 +526,7 @@ impl Pipeline {
     }
 
     /// `drain`, and again after each timer a run waits on (a reply wait with `attention:
-    /// false` and a `timeout` or `timeout_at`, docs/reference/cli.md, `daemon --once`),
+    /// false` and a `timeout` or `timeout_at`, or a script's `backoff`, docs/reference/cli.md, `daemon --once`),
     /// sleeping until the earliest or until a file arrives in `inbox/`: returns when nothing
     /// can move on without outside input.
     pub(crate) fn drain_with_timers(&mut self) -> Result<(), Stop> {
@@ -718,14 +718,14 @@ impl Pipeline {
             )
     }
 
-    /// Whether run `id` is `active` or `pending`: it will wait again, or finish, and a reply
+    /// Whether run `id` is `active` or `pending`, or waits out a script's `backoff`: it will wait again, or finish, and a reply
     /// to it is delivered then (or rejected, once it finished). So too one that cannot be
     /// read: its reply stays queued until it is repaired.
     fn not_yet_waiting(&self, id: &str) -> bool {
-        matches!(
-            self.ctx.status_of(id).map(|(status, _)| status),
-            Ok(RunStatus::Active | RunStatus::Pending) | Err(_)
-        )
+        match self.ctx.status_of(id) {
+            Ok((RunStatus::Active | RunStatus::Pending, _)) | Err(_) => true,
+            Ok((_, events)) => crate::events::waiting_attempt(&events).is_some(),
+        }
     }
 
     /// A free slot of machine `name`.

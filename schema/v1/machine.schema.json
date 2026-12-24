@@ -155,6 +155,12 @@
         },
         "default": {
           "description": "The value when a message's `params` does not set it. Required, and of the entry's `type` (V14)."
+        },
+        "description": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "What the value is for, in a sentence, as JSON Schema's `description`: for whoever sends the message, a person or a program that offers the machine to one, such as an MCP server. It changes nothing in a run.",
+          "examples": ["The prompt to render, in plain words."]
         }
       },
       "allOf": [
@@ -357,6 +363,7 @@
               ],
               "examples": [3, ["local", "local", "claude", "local"]]
             },
+            "backoff": { "$ref": "#/$defs/backoff" },
             "timeout": {
               "$ref": "#/$defs/duration",
               "description": "How long each attempt may run before decree stops it; a timed-out attempt fails. A duration (V16). Default: no limit."
@@ -367,8 +374,32 @@
       "examples": [
         "implement",
         { "name": "implement", "attempts": 2, "timeout": "1h" },
-        { "name": "implement", "attempts": ["local", "local", "claude", "local"], "timeout": "3h" }
+        { "name": "implement", "attempts": ["local", "local", "claude", "local"], "timeout": "3h" },
+        { "name": "ask", "attempts": 6, "backoff": { "initial": "30s", "factor": 2, "max": "10m" } }
       ]
+    },
+    "backoff": {
+      "type": "object",
+      "description": "How long the run waits before each attempt after the first: `initial`, then each wait `factor` times the one before, at most `max`, as a Step Functions `Retry`'s `IntervalSeconds`, `BackoffRate` and `MaxDelaySeconds`. Meanwhile the run is `waiting`, holds no slot of its machine's `concurrency`, and survives a restart. Needs `attempts` of 2 or more (V16). Default: none, the next attempt runs at once.",
+      "required": ["initial"],
+      "additionalProperties": false,
+      "properties": {
+        "initial": {
+          "$ref": "#/$defs/duration",
+          "description": "The wait before the second attempt: a duration of at least 1s (V16)."
+        },
+        "factor": {
+          "type": "number",
+          "minimum": 1,
+          "default": 2,
+          "description": "What each wait after the first is the one before times; 1 waits the same each time."
+        },
+        "max": {
+          "$ref": "#/$defs/duration",
+          "description": "The longest wait, at least `initial` (V16). Default: no limit."
+        }
+      },
+      "examples": [{ "initial": "30s", "factor": 2, "max": "10m" }]
     },
     "modelInvoke": {
       "type": "object",

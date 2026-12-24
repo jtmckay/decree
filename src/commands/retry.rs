@@ -23,8 +23,8 @@ use crate::commands::print_json;
 use crate::commands::process::context;
 use crate::error::DecreeError;
 use crate::events::{
-    cancelled, current_state, first_text, is_transition, is_type, run_attempt, text, Event,
-    EventLog,
+    cancelled, current_state, first_text, is_transition, is_type, run_attempt, text,
+    waiting_attempt, Event, EventLog,
 };
 use crate::interpreter::recover::{mirror_state, RunStatus};
 use crate::interpreter::Context;
@@ -113,6 +113,12 @@ pub(crate) fn retry(
     let status = ctx.status(machine, &events, false);
     match status {
         RunStatus::Interrupted | RunStatus::Finished => {}
+        RunStatus::Waiting if waiting_attempt(&events).is_some() => {
+            return Err(DecreeError::Other(format!(
+                "run {id} is waiting out its script's `backoff`, not interrupted: its next attempt \
+                 runs by itself; `decree status {id}` says when, and `decree cancel {id}` ends it"
+            )))
+        }
         RunStatus::Waiting => {
             return Err(DecreeError::Other(format!(
                 "run {id} is waiting for a reply, not interrupted; answer it with `decree reply`, \

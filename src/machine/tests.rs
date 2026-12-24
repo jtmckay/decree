@@ -105,6 +105,7 @@ fn reference_examples_load() {
         Some(Invoke::Script(ScriptInvoke {
             name: "implement".into(),
             attempts: Some(Attempts::Values(vec!["local".into(), "claude".into()])),
+            backoff: None,
             timeout: None,
         }))
     );
@@ -177,6 +178,7 @@ fn feature_arena_has_eleven_states_plus_root() {
         Some(Invoke::Script(ScriptInvoke {
             name: "verify".into(),
             attempts: None,
+            backoff: None,
             timeout: None,
         }))
     );
@@ -1002,6 +1004,7 @@ fn script_and_machine_take_a_bare_name_or_the_long_form() {
         Some(Invoke::Script(ScriptInvoke {
             name: "s".into(),
             attempts: None,
+            backoff: None,
             timeout: None,
         }))
     );

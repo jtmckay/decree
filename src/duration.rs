@@ -38,11 +38,29 @@ pub fn parse(text: &str) -> Result<Duration, String> {
     Ok(Duration::from_secs(n * secs_per_unit))
 }
 
+/// `duration` as this format writes it, in the largest unit that divides it.
+pub fn text(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    let units = [(24 * 60 * 60, 'd'), (60 * 60, 'h'), (60, 'm')];
+    let (n, unit) = units
+        .into_iter()
+        .find(|(per, _)| secs > 0 && secs.is_multiple_of(*per))
+        .map_or((secs, 's'), |(per, unit)| (secs / per, unit));
+    format!("{n}{unit}")
+}
+
 /// Deserialize an optional `timeout`: any scalar, so that a bare number fails with the
 /// format rather than a type error (V16).
 pub fn deserialize_timeout<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Duration>, D::Error> {
+    deserialize(deserializer)
+        .map(Some)
+        .map_err(|e| serde::de::Error::custom(format!("timeout: {e}")))
+}
+
+/// Deserialize a duration, written as `deserialize_timeout` takes one.
+pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
     let value = serde_norway::Value::deserialize(deserializer)?;
     let text = match &value {
         serde_norway::Value::String(s) => s.clone(),
@@ -51,9 +69,14 @@ pub fn deserialize_timeout<'de, D: Deserializer<'de>>(
             .trim_end()
             .to_string(),
     };
-    parse(&text)
-        .map(Some)
-        .map_err(|e| serde::de::Error::custom(format!("timeout: {e} (V16)")))
+    parse(&text).map_err(|e| serde::de::Error::custom(format!("{e} (V16)")))
+}
+
+/// `deserialize`, for an optional key that is present.
+pub fn deserialize_some<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Duration>, D::Error> {
+    deserialize(deserializer).map(Some)
 }
 
 #[cfg(test)]
@@ -67,6 +90,14 @@ mod tests {
         assert_eq!(parse("12h"), Ok(Duration::from_secs(12 * 3600)));
         assert_eq!(parse("7d"), Ok(Duration::from_secs(7 * 86400)));
         assert_eq!(parse("0s"), Ok(Duration::ZERO));
+    }
+
+    #[test]
+    fn test_text_writes_what_parse_reads() {
+        for t in ["0s", "90s", "10m", "12h", "7d"] {
+            assert_eq!(parse(t).map(text), Ok(t.to_string()));
+        }
+        assert_eq!(text(Duration::from_secs(3600)), "1h");
     }
 
     #[test]
