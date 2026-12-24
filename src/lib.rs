@@ -21,6 +21,7 @@ pub(crate) mod message;
 pub(crate) mod official;
 pub(crate) mod open;
 pub(crate) mod plugin;
+pub(crate) mod reaper;
 pub(crate) mod reply;
 pub(crate) mod runtime;
 pub(crate) mod slots;
@@ -100,6 +101,11 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
             machines,
             exclude_machines,
         } => {
+            // Before any thread starts: as a container's first process, only this one's child
+            // goes on.
+            if let Some(code) = reaper::split()? {
+                std::process::exit(code);
+            }
             let select = filter::Select::new(machines, exclude_machines);
             if once {
                 commands::process::run(&root()?, quiet, &select)
