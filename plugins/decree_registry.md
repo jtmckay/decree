@@ -204,6 +204,10 @@ One table of where things are: each server, the services it runs, their addresse
 decree install decree_registry
 ```
 
+## What it needs
+
+- `bash` 5 or newer (macOS ships 3.2; `brew install bash`), `curl` and `jq`, listed in `machines/decree_registry/scripts/requirements`.
+
 ## The table
 
 Write `.decree/machines/decree_registry/state/services.git.txt`, one service per line; `#` at the start of a line or after a space starts a comment, so an address may hold one. It is the project's, so it is committed and no install replaces it:

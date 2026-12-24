@@ -105,13 +105,13 @@ scripts:
 
     run=()
     skipped=()
-    for script in "${optional[@]}"; do
+    for script in ${optional[@]+"${optional[@]}"}; do
       if has "${script}"; then run+=("${script}"); else skipped+=("${script}"); fi
     done
-    run+=("${required[@]}")
+    run+=(${required[@]+"${required[@]}"})
 
     if [ "${#run[@]}" -eq 0 ]; then
-      echo "gate: package.json defines none of $(list "${optional[@]}"): checked nothing" | tee "${log}"
+      echo "gate: package.json defines none of $(list ${optional[@]+"${optional[@]}"}): checked nothing" | tee "${log}"
       echo pass > "${DECREE_EVENT_FILE}"
       exit 0
     fi

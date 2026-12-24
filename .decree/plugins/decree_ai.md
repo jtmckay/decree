@@ -208,14 +208,15 @@ scripts:
     AI_NUDGES="${AI_NUDGES:-2}"
     ai_opencode() {
       local out="${DECREE_RUN_DIR}/opencode.out" nudge=0 status=0
+      # An empty array counts as unset in bash 3.2 (macOS), hence the `+` below.
       local model=()
       [ -z "${OPENCODE_MODEL:-}" ] || model=(-m "${OPENCODE_MODEL}")
-      opencode_call "${out}" "${model[@]}" "$1" || status=$?
+      opencode_call "${out}" ${model[@]+"${model[@]}"} "$1" || status=$?
       while grep -q 'permission requested: .*auto-rejecting' "${out}" && [ "${nudge}" -lt "${AI_NUDGES}" ]; do
         nudge=$((nudge + 1))
         echo "=== opencode: a tool call was rejected; continuing the session (${nudge}/${AI_NUDGES}) ===" >&2
         status=0
-        opencode_call "${out}" -c "${model[@]}" "A tool call you made was rejected because it \
+        opencode_call "${out}" -c ${model[@]+"${model[@]}"} "A tool call you made was rejected because it \
     used a path outside the project, such as /tmp. Write scratch files only under \
     ${DECREE_RUN_DIR}. Continue the task from where you stopped and finish it exactly as \
     the first instructions say, including how to end your reply." || status=$?

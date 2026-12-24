@@ -52,7 +52,8 @@ scripts:
       id=$(basename "${dir}")
       finished "${id}" || continue
       ts=$(tail -n 1 "${dir}events.jsonl" | jq -r '.ts')
-      when=$(date -d "${ts}" +%s 2>/dev/null) || continue
+      # jq, since GNU and macOS date read a time in different ways.
+      when=$(jq -n --arg ts "${ts}" '$ts | sub("\\.[0-9]+"; "") | fromdateiso8601' 2>/dev/null) || continue
       [ "${when}" -lt "${cutoff}" ] || continue
       parent=$(sed -n '2,/^---$/s/^parent: //p' "${dir}message.md" 2>/dev/null | head -n 1)
       if [ -n "${parent}" ] && [ -d "${runs}/${parent}" ] && ! finished "${parent}"; then
@@ -87,4 +88,4 @@ It never deletes a run that is not finished, a child run whose parent is not fin
 - **Another age:** set `PRUNE_OLDER_THAN` in `.decree/.env` (`PRUNE_OLDER_THAN=7d`).
 - **Another day:** edit the installed cron file, `.decree/machines/decree_prune/cron/weekly.md`: once installed, a cron file is the project's, and no install replaces it (`decree install --cron` takes the plugin's back). To keep a schedule in a committed file, extend `decree_prune` with a plugin of your own holding `cron/weekly.md`; it runs instead of `decree_prune`'s.
 - **Now:** `echo "Prune." | decree emit --machine decree_prune && decree daemon --once`; with `PRUNE_DRY_RUN=1` it lists what it would delete and deletes nothing.
-- **Needs:** `jq` and GNU `date` on `PATH`.
+- **Needs:** `jq` on `PATH`.

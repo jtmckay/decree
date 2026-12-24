@@ -115,7 +115,7 @@ scripts:
     fi
     path=".decree/machines/${machine}/order/${file}"
     if [ -z "${hash}" ] && [ -f "${path}" ]; then
-      hash=$(sha256sum "${path}" | cut -d' ' -f1)
+      hash=$(order_sha256 < "${path}")
     fi
     if [ -z "${hash}" ]; then
       echo "order: ${order}: the file is gone; run ${child} is not adopted"
@@ -141,11 +141,15 @@ scripts:
         exit 2
         ;;
     esac
+    # The sha256 of stdin; macOS has shasum, not sha256sum.
+    order_sha256() {
+      if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1
+    }
     dir=${DECREE_STATE_DIR:?emit_if_changed runs from a decree script}
     record="${dir}/${key}${suffix}"
     message=$(cat; echo x)
     message=${message%x}
-    hash=$(printf '%s' "${message}" | sha256sum | cut -d' ' -f1)
+    hash=$(printf '%s' "${message}" | order_sha256)
     if [ -f "${record}" ] && [ "$(cat "${record}")" = "${hash}" ]; then
       echo "${key}: unchanged since it was queued; not queued again"
       exit 0
@@ -220,20 +224,26 @@ scripts:
     #   order_run_set <key> <sha256> <run id>
     #                                record it, in place of any line for that file, sorted
     #   order_run_drop <key>         forget the file's run
+    #   order_sha256 < file          its sha256
     # <key> is `<machine>/<file>`.
     order_pauses="${DECREE_RUN_DIR}/order.pauses"
     order_runs="${DECREE_STATE_DIR}/runs.txt"
 
     order_busy() {
-      local k t ms
+      local k
       k=$(cat "${order_pauses}" 2>/dev/null || echo 0)
       (( k > 0 )) || echo "$1"
-      t="${EPOCHREALTIME//[!0-9]/}"
-      ms=$(( 10#$t / 1000 + (k >= 5 ? 30000 : 1000 << k) ))
-      jq -nr --argjson ms "${ms}" '($ms / 1000 | floor | strftime("%Y-%m-%dT%H:%M:%S")) + "." + ("00" + ($ms % 1000 | tostring))[-3:] + "Z"' \
+      jq -nr --argjson wait "$(( k >= 5 ? 30000 : 1000 << k ))" \
+        '(now * 1000 | floor) + $wait
+          | (. / 1000 | floor | strftime("%Y-%m-%dT%H:%M:%S")) + "." + ("00" + (. % 1000 | tostring))[-3:] + "Z"' \
         > "${DECREE_RUN_DIR}/order.deadline"
       echo $(( k + 1 )) > "${order_pauses}"
       echo busy > "${DECREE_EVENT_FILE}"
+    }
+
+    # The sha256 of stdin; macOS has shasum, not sha256sum.
+    order_sha256() {
+      if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1
     }
 
     order_run_of() {
@@ -355,7 +365,7 @@ scripts:
       done | LC_ALL=C sort -t "$(printf '\t')" -k1,1 -k2,2
     }
     while IFS="$(printf '\t')" read -r file machine path; do
-      hash=$(sha256sum "${path}" | cut -d' ' -f1)
+      hash=$(order_sha256 < "${path}")
       record="${machines}/${machine}/state/order.git.txt"
       if [ -f "${record}" ] && grep -qxF "${file} ${hash}" "${record}"; then
         continue
@@ -432,12 +442,16 @@ scripts:
     #   record.sh <machine> <file> that order file, hashed now: a `commit` script calls it for a
     #                              run with `order:` so the line is in the run's one commit
     set -euo pipefail
+    # The sha256 of stdin; macOS has shasum, not sha256sum.
+    order_sha256() {
+      if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1
+    }
     if [ $# -ge 2 ]; then
       machine=$1
       file=$2
       path=".decree/machines/${machine}/order/${file}"
       [ -f "${path}" ] || exit 0
-      hash=$(sha256sum "${path}" | cut -d' ' -f1)
+      hash=$(order_sha256 < "${path}")
     else
       IFS="$(printf '\t')" read -r machine file hash < "${DECREE_RUN_DIR}/next"
     fi
@@ -477,7 +491,7 @@ An order run of decree 0.6 ran each file as its child, waiting in its state `run
 
 - **Commit** each `order/` folder and each `state/order.git.txt` (`decree init`'s `.gitignore` keeps both in git), so a fresh clone runs only what has not run.
 - **One file per start:** set `ORDER_MAX=1` for the daemon (`ORDER_MAX=1 decree daemon --once`); the rest wait for the next start.
-- **Needs:** `jq` and `sha256sum` on `PATH`.
+- **Needs:** `jq`, and `sha256sum` or `shasum` (macOS has it), on `PATH`.
 
 ## Queue a message only when it changed
 

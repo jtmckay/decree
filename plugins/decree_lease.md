@@ -877,7 +877,7 @@ A lease is a decree run of this machine, and its run id is the lease's id. Nothi
 
 ## What it needs
 
-- `bash`, `flock` (util-linux), `timeout` (coreutils), `jq` and `curl`, listed in `machines/decree_lease/scripts/requirements`, so `decree_infra`'s `run.sh check` checks them.
+- `bash` 5 or newer, `flock` (util-linux), `timeout` (coreutils), `jq` and `curl`, listed in `machines/decree_lease/scripts/requirements`, so `decree_infra`'s `run.sh check` checks them.
 - `decree daemon` running: a waiting lease looks again only when it is the one the rules would pick next after a change to its line (a lease leaves the line or the holders, or is granted, and wakes that one alone) or when time alone could change the pick (a holder's expiry, the linger's end, the mode's slice), and at least every 60 to 75 s; a held one waits, without looking, until its expiry. Both are the deadlines of their waits (`timeout_at`). `decree daemon --once` keeps going through both, until no lease is left waiting or held. Those waits are timers, not questions for a person (`attention: false`), so a lease never puts a file in `.decree/attention/`.
 
 ## Adding it

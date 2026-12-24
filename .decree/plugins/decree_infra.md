@@ -322,7 +322,7 @@ This project's environment.
 
 ## What it needs
 
-- git, and an AI CLI on `PATH` (`claude`, `opencode` or `copilot`; see `AI_CLI`).
+- git, bash 4 or newer (macOS ships 3.2; `brew install bash`), and an AI CLI on `PATH` (`claude`, `opencode` or `copilot`; see `AI_CLI`).
 
 ## How to use it
 

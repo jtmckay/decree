@@ -3424,7 +3424,7 @@ ComfyUI's API is fire and forget: `POST /prompt` queues a workflow and answers a
 ## What it needs
 
 - A running ComfyUI with the models its workflows load (FLUX2 for the images, WAN2.2 14B for the video), at `COMFY_URL` (`http://127.0.0.1:8188` by default, in `.decree/.env`).
-- `curl` and `jq`.
+- `curl`, `jq` and bash 4 or newer (macOS ships 3.2; `brew install bash`).
 
 ## How to use it
 
