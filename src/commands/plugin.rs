@@ -647,7 +647,10 @@ fn merge(doc: &mut Json, extra: Json) {
 }
 
 /// `decree export` with no name: export every plugin whose installed copy differs from
-/// its plugin file (edited in place, or by a run), so the edits reach `plugins/`. `commit`
+/// its plugin file (edited in place, or by a run), and every machine no plugin installed (one
+/// `decree new` or a person wrote), so what git ignores in `machines/` reaches `plugins/`. Such
+/// a machine that does not load is named on stderr and left, as it may be half written: it
+/// must not stop a run's `commit`. `commit`
 /// runs it before it commits. A plugin that fails the schema, or is not installed, is skipped,
 /// and so is a conflict (its file changed since it was installed): exporting would write the
 /// old installed version over the new file, so it is named and left for a person to merge.
@@ -682,6 +685,34 @@ pub fn export_edited(
         }
         exported.push(p.name);
     }
+    let ids = crate::machine::machine_paths(&decree_dir)?
+        .into_keys()
+        .collect();
+    let mut unloadable = false;
+    // One whose plugin file was deleted is on its way out: `decree install` removes it.
+    let removed = plugin::status(&decree_dir)?.removed;
+    for name in plugin::unplugged(&decree_dir, &ids)? {
+        if removed.contains(&name) {
+            continue;
+        }
+        let fresh = match plugin::reserved_name(&name) {
+            Some(why) => Err(DecreeError::Other(why)),
+            None => plugin::export(&decree_dir, &name),
+        };
+        match fresh {
+            Ok(fresh) => {
+                if !dry_run {
+                    plugin::write_and_install(&decree_dir, &fresh)?;
+                }
+                exported.push(name);
+            }
+            Err(e) => {
+                unloadable = true;
+                eprintln!("not exported: machine `{name}`: {e}");
+            }
+        }
+    }
+    exported.sort();
     match format {
         Format::Json => print_json(&json!({
             "action": "export",
@@ -704,8 +735,12 @@ pub fn export_edited(
                     ARCHIVE = plugin::ARCHIVE_DIR
                 );
             }
-            if exported.is_empty() && conflicts.is_empty() && official_edited.is_empty() {
-                println!("no plugin's installed copy differs from its file: nothing to export");
+            if exported.is_empty()
+                && conflicts.is_empty()
+                && official_edited.is_empty()
+                && !unloadable
+            {
+                println!("every machine of your own is in {DECREE_DIR}/{PLUGINS_DIR}/ as it is: nothing to export");
             }
             let verb = if dry_run { "would write" } else { "wrote" };
             for name in &exported {
@@ -795,15 +830,8 @@ fn print_rows(rows: &[(String, String, Vec<String>)]) {
     }
 }
 
-/// The official plugins the project does not have, as `decree list` prints them; `init`
-/// prints them too.
-pub fn print_available(decree_dir: &Path) -> Result<(), DecreeError> {
-    let doc = listing(decree_dir)?;
-    print_available_from(&doc);
-    Ok(())
-}
-
-fn print_available_from(doc: &Json) {
+/// The official plugins the project does not have, as `decree list` prints them.
+fn print_available(doc: &Json) {
     let rows: Vec<(String, String, Vec<String>)> = doc["available"]
         .as_array()
         .into_iter()
@@ -897,7 +925,7 @@ pub fn list(project_root: &Path, format: Format) -> Result<(), DecreeError> {
         }
     }
     println!();
-    print_available_from(&doc);
+    print_available(&doc);
     let marks: Vec<&str> = doc["plugins"]
         .as_array()
         .into_iter()

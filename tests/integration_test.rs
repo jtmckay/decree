@@ -77,28 +77,6 @@ fn test_init_creates_directory_structure() {
     assert!(!decree.join("lib").exists());
 }
 
-/// The official plugins `init` lists: every one, by name.
-const OFFICIAL: [&str; 18] = [
-    "decree_ai",
-    "decree_comfy",
-    "decree_develop",
-    "decree_develop_by_size",
-    "decree_develop_node",
-    "decree_develop_react",
-    "decree_develop_rust",
-    "decree_gliner_router",
-    "decree_infra",
-    "decree_lease",
-    "decree_llm_router",
-    "decree_newsletter",
-    "decree_order",
-    "decree_prune",
-    "decree_qa",
-    "decree_registry",
-    "decree_router",
-    "decree_skill",
-];
-
 /// Snapshot of every file under `root` with its contents, for "changes nothing" checks.
 fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, Vec<u8>)>) {
@@ -119,8 +97,7 @@ fn snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
 }
 
 /// AC (A10): `init` in an empty directory exits 0 without reading stdin; `plugins/`,
-/// `machines/` and `scripts/` hold no plugin files; it lists every official plugin and the
-/// `decree install` line; and `decree check` passes.
+/// `machines/` and `scripts/` hold no plugin files; it names `decree list`; and `decree check` passes.
 #[test]
 fn test_init_stdin_closed_asks_nothing() {
     let dir = TempDir::new().unwrap();
@@ -151,28 +128,9 @@ fn test_init_stdin_closed_asks_nothing() {
     let decree = dir.path().join(".decree");
     assert_eq!(fs::read_dir(decree.join("plugins")).unwrap().count(), 4);
     assert!(!decree.join("scripts").exists());
-    // Every official plugin init did not add, one line each with its description, then the
-    // line that adds one.
-    let listed: Vec<&str> = stdout
-        .lines()
-        .skip_while(|l| !l.starts_with("Official plugins"))
-        .skip(1)
-        .take_while(|l| l.starts_with("  "))
-        .map(|l| l.split_whitespace().next().unwrap())
-        .collect();
-    let others: Vec<&str> = OFFICIAL
-        .into_iter()
-        .filter(|n| !["decree_ai", "decree_order", "decree_prune", "decree_skill"].contains(n))
-        .collect();
-    assert_eq!(listed, others, "{stdout}");
-    assert!(
-        stdout
-            .lines()
-            .last()
-            .unwrap()
-            .contains("`decree install decree_develop`"),
-        "{stdout}"
-    );
+    // It names `decree list` rather than list the official plugins itself.
+    assert!(stdout.contains("`decree list`"), "{stdout}");
+    assert!(!stdout.contains("decree_comfy"), "{stdout}");
     // Without --ai and with nothing on PATH, AI_CLI is left for the plugins to detect.
     let env = fs::read_to_string(decree.join(".env.example")).unwrap();
     assert!(env.contains("\n# AI_CLI=claude\n"), "{env}");

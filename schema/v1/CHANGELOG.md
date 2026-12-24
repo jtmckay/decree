@@ -8,6 +8,7 @@ Changes to the schemas in this folder. Within `v1` changes are additive only, bu
 
 - `machine.schema.json`: a `script` invoke's `backoff` (`{ initial, factor?, max? }`), the wait between its `attempts` ([machines.md](../../docs/reference/machines.md#two-kinds-of-retry)); a `data` entry's `description`.
 - `events.schema.json`: a third kind of `waiting`, a script's next attempt (`state`, `attempt`, `retry_at`), and the `received` that begins it (`event: "attempt"`, `attempt`).
+- `cli/plugin.schema.json`: `export` with no name lists in `exported` also the machines no plugin had installed.
 - `cli/new.schema.json`: what `decree new --format json` prints, `{ "machine", "files": [path] }`.
 - `cli/dismiss.schema.json`: what `decree dismiss --format json` prints, `{ "dismissed": [id] }`. `cli/status.schema.json`: dismissed runs are under `finished.dismissed`, and `status <id>` gives `dismissed` (`{ at, note? }`).
 - `cli/status.schema.json`: `status <id>` of a message in inbox/ has `status: "queued"`, `state: null`, no events, `position` and `held`; `counts.unreadable` and `runs.unreadable` (`{ id, error }`), the runs whose events.jsonl cannot be read; a run's `attempt` and `retry_at` while it waits out a `backoff`.

@@ -270,7 +270,7 @@ The other official plugins are `decree_router` (the default router a `model` sta
 | `decree install [NAME...\|FILE\|-]` | Install every plugin in `.decree/plugins/` (after a clone, a pull or an upgrade: official plugins become this decree's copy), the named ones (seeding an official one), or a plugin file or `-` for stdin (`curl -fsSL URL \| decree install -`) |
 | `decree install --update [NAME...]` | Fetch each plugin with a `source` from its URL, show the diff and ask before taking it (on a terminal) |
 | `decree list` | The plugins in `.decree/plugins/` (official or own, `extends`, `differs`, install state), the machines no plugin installed, and the official plugins not yet installed |
-| `decree export [NAME]` | Write `.decree/plugins/<name>.md` from an installed copy (for a plugin that extends another, only what differs); with no name, every plugin of your own edited in place. Never an official one |
+| `decree export [NAME]` | Write `.decree/plugins/<name>.md` from an installed copy (for a plugin that extends another, only what differs); with no name, every machine of your own that is new or was edited. Never an official one |
 | `decree check [--format text\|json\|sarif]` | Validate machines and pending messages; `sarif` for code scanning |
 | `decree graph` | Write a Mermaid diagram per machine, `.decree/machines/<name>/graph.md`, and `.decree/system.md` |
 | `decree daemon --once [--machine M \| --exclude-machine M]` | Start, fire `@reboot` cron files (so `decree_order` runs the order files), deliver replies, continue pending runs and drain `inbox/`, then exit; `--machine` runs only those machines, `--exclude-machine` all but those, so several processes can share one folder |

@@ -281,10 +281,10 @@ pub enum Command {
 
     /// Write .decree/plugins/<name>.md from the installed copy in .decree/machines/<name>/
     Export {
-        /// Machine to export [default: every plugin whose installed copy differs from its file]
+        /// Machine to export [default: every machine of your own that is not in .decree/plugins/ as it is]
         name: Option<String>,
 
-        /// With no name: print the plugins whose installed copy differs from their file, and write nothing
+        /// With no name: print the files it would write, and write nothing
         #[arg(long, conflicts_with = "name")]
         dry_run: bool,
 

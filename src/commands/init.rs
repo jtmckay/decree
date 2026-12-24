@@ -1,6 +1,5 @@
 use crate::cli::AiBackend;
 use crate::commands::graph;
-use crate::commands::plugin;
 use crate::error::DecreeError;
 use crate::layout;
 use crate::official::skill_files;
@@ -151,9 +150,7 @@ pub fn run(ai: Option<AiBackend>, permissions: bool) -> Result<(), DecreeError> 
     println!(
         "Start with a machine of your own: `decree new hello`, then `decree run hello \"hi\"`."
     );
-    println!();
-    plugin::print_available(decree_dir)?;
-    println!("Delete a file in .decree/plugins/ to drop that plugin, then run `decree install`. Official plugins (decree_*) are never edited: a plugin of your own that extends one holds your changes. Add an official plugin with `decree install <name>`, such as `decree install decree_develop`.");
+    println!("See the official plugins, such as `decree_develop`, with `decree list`.");
     Ok(())
 }
 
@@ -166,10 +163,11 @@ fn add_defaults(decree_dir: &Path) -> Result<(), DecreeError> {
         let p = o.plugin().map_err(DecreeError::Other)?;
         std::fs::write(decree_dir.join(crate::plugin::plugin_file(name)), o.text)?;
         crate::plugin::install(decree_dir, &p, o.text.as_bytes())?;
-        println!(
-            "Added the official plugin `{name}` (delete .decree/plugins/{name}.md to drop it)."
-        );
     }
+    println!(
+        "Added the default plugins: {}.",
+        crate::official::DEFAULTS.join(", ")
+    );
     Ok(())
 }
 

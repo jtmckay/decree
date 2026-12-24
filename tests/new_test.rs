@@ -94,3 +94,41 @@ fn a_name_that_is_taken_reserved_or_no_name_is_refused() {
         kept
     );
 }
+
+/// `decree export` with no name takes a machine no plugin installed, once; one that does not
+/// load is named and left, and does not stop the others.
+#[test]
+fn export_with_no_name_takes_a_new_machine() {
+    let dir = project();
+    assert_eq!(decree(&dir, &["new", "fresh"]).0, 0);
+    let broken = dir.path().join(".decree/machines/broken");
+    std::fs::create_dir_all(&broken).unwrap();
+    std::fs::write(broken.join("machine.yml"), "name: broken\n").unwrap();
+    let file = dir.path().join(".decree/plugins/fresh.md");
+
+    let (code, stdout, stderr) = decree(&dir, &["export", "--dry-run"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "would write .decree/plugins/fresh.md\n");
+    assert!(!file.exists());
+
+    let (code, stdout, stderr) = decree(&dir, &["export"]);
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(stdout, "wrote .decree/plugins/fresh.md\n");
+    assert!(
+        stderr.contains("not exported: machine `broken`"),
+        "{stderr}"
+    );
+    assert!(file.is_file());
+    assert!(!dir.path().join(".decree/plugins/broken.md").exists());
+
+    std::fs::remove_file(broken.join("machine.yml")).unwrap();
+    let (_, stdout, _) = decree(&dir, &["export"]);
+    assert!(stdout.contains("nothing to export"), "{stdout}");
+
+    // Its plugin file deleted, the machine waits for `decree install` to remove it: export
+    // does not bring it back.
+    fs::remove_file(&file).unwrap();
+    let (_, stdout, _) = decree(&dir, &["export"]);
+    assert!(stdout.contains("nothing to export"), "{stdout}");
+    assert!(!file.exists());
+}

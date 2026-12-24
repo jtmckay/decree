@@ -298,7 +298,7 @@
       "properties": {
         "action": {
           "const": "export",
-          "description": "`decree export` with no name: every plugin whose installed copy differed from its file, exported."
+          "description": "`decree export` with no name: every plugin whose installed copy differed from its file, and every machine no plugin installed, exported."
         },
         "exported": {
           "type": "array",
@@ -306,7 +306,7 @@
             "type": "string",
             "pattern": "^[a-z][a-z0-9_]*$"
           },
-          "description": "The plugins exported (or, with `dry_run`, that would be), by name; empty when no installed copy differed."
+          "description": "The plugins exported (or, with `dry_run`, that would be), by name; empty when `plugins/` holds each machine as it is."
         },
         "conflicts": {
           "type": "array",
