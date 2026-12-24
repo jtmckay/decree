@@ -1,31 +1,68 @@
 name: Release
 
-# A pushed `v*` tag becomes a GitHub release with a static Linux x86-64 binary, its sha256 and
-# install.sh. A tag with a `-` (v0.5.0-beta.12) is a prerelease; install.sh still finds it.
+# A pushed `v*` tag becomes a GitHub release with a binary for Linux (static) and macOS, x86-64
+# and ARM, the sha256 of each, and install.sh. A tag with a `-` (v0.5.0-beta.12) is a
+# prerelease; install.sh still finds it. Every binary is built and tried on a machine of its
+# own kind, and none is published unless all of them work. Started by hand (`gh workflow run
+# release.yml`), it builds and tries them, and publishes nothing.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - { asset: decree-x86_64-linux, target: x86_64-unknown-linux-musl, runner: ubuntu-latest }
+          - { asset: decree-aarch64-linux, target: aarch64-unknown-linux-musl, runner: ubuntu-24.04-arm }
+          - { asset: decree-x86_64-macos, target: x86_64-apple-darwin, runner: macos-15-intel }
+          - { asset: decree-aarch64-macos, target: aarch64-apple-darwin, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    env:
+      ASSET: ${{ matrix.asset }}
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
-      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
+      - run: cargo build --release --locked --target "${TARGET}"
       - name: Package
+        run: |
+          cp "target/${TARGET}/release/decree" "${ASSET}"
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          ${sum} "${ASSET}" > "${ASSET}.sha256"
+      - name: The binary is the tag's version
+        if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          bin=target/x86_64-unknown-linux-musl/release/decree
-          [ "$("${bin}" --version)" = "decree ${TAG#v}" ] || { echo "Cargo.toml version is not ${TAG}" >&2; exit 1; }
-          cp "${bin}" decree-x86_64-linux
-          sha256sum decree-x86_64-linux > decree-x86_64-linux.sha256
+          [ "$("./${ASSET}" --version)" = "decree ${TAG#v}" ] || { echo "Cargo.toml version is not ${TAG}" >&2; exit 1; }
+      - name: Try the binary
+        run: .github/smoke.sh "${PWD}/${ASSET}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -34,4 +71,4 @@ jobs:
           pre=
           case "${TAG}" in *-*) pre=--prerelease ;; esac
           gh release create "${TAG}" ${pre} --verify-tag --title "decree ${TAG#v}" --generate-notes \
-            decree-x86_64-linux decree-x86_64-linux.sha256 install.sh
+            dist/* install.sh
