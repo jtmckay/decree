@@ -309,6 +309,53 @@ fn prune_leaves_no_file_for_a_removed_run() {
     assert!(p.open().contains(&waiting));
 }
 
+/// AC: `decree_prune` leaves a finished run a decree process holds, by its flock or, where
+/// there is no flock(1), by the pid in its lock file; one nobody holds goes.
+#[test]
+fn prune_leaves_a_run_a_process_holds() {
+    let p = Project::new();
+    let [finished, ..] = three_runs(&p);
+    let script = p.tmp.path().join("prune.sh");
+    fs::write(
+        &script,
+        common::plugin_script("plugins/decree_prune.md", "prune.sh"),
+    )
+    .unwrap();
+    // PATH without flock(1).
+    let bin = p.tmp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    for tool in [
+        "bash", "date", "tail", "jq", "basename", "sed", "head", "rm",
+    ] {
+        let path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|d| d.join(tool))
+            .find(|f| f.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(path, bin.join(tool)).unwrap();
+    }
+    let prune = |flock: bool| {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg(&script)
+            .current_dir(p.tmp.path())
+            .env("PRUNE_OLDER_THAN", "0s");
+        if !flock {
+            cmd.env("PATH", &bin);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let run = p.path(&format!("runs/{finished}"));
+    let lock = common::hold_lock(&run.join(".lock"), &format!("{} 1", std::process::id()));
+    prune(true);
+    assert!(run.exists(), "a run held by flock was pruned");
+    prune(false);
+    assert!(run.exists(), "a run whose lock names a live pid was pruned");
+    drop(lock);
+    prune(true);
+    assert!(!run.exists(), "a run nobody holds was kept");
+}
+
 /// `.decree/.gitignore` as `decree init` of 0.6.2 wrote it: no `open/` or `keys/` line.
 const GITIGNORE_0_6_2: &str = "\
 inbox/

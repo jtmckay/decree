@@ -1012,6 +1012,169 @@ fn holders_stop_joining_once_another_mode_waits_past_the_slice() {
     p.stop();
 }
 
+/// AC: with room for more holders, a lease that asks after one in another mode does not join,
+/// within the slice too: the holders drain, and the other mode goes next, then it.
+#[test]
+fn nobody_new_joins_once_another_mode_waits() {
+    let p = Project::with_rules("gpu 20s 1s 30m * 3\n");
+    p.holders.set(3);
+    p.start();
+    let a = p.ask_mode("x");
+    p.wait_state(&a, "held");
+    let d = p.ask_mode("y");
+    p.wait_for("d in line", || p.in_line(&d));
+    let e = p.ask_mode("x");
+    let f = p.ask_mode("x");
+    p.wait_for("e and f in line", || p.in_line(&e) && p.in_line(&f));
+    p.never_held_for(&e, Duration::from_secs(2));
+    p.send(&a, "release");
+    p.wait_state(&d, "held");
+    assert!(!p.held(&e) && !p.held(&f));
+    p.send(&d, "release");
+    // With no other mode waiting, both hold it together.
+    p.wait_for("e and f held", || p.held(&e) && p.held(&f));
+    assert_eq!(p.swaps(), vec!["\"\" -> x", "\"x\" -> y", "\"y\" -> x"]);
+    p.send(&e, "release");
+    p.send(&f, "release");
+    p.wait_finished(&f, "done");
+    p.stop();
+}
+
+/// AC: a lease that cannot leave (here its rules were broken meanwhile) fails, naming why,
+/// instead of ending `done` still holding the resource; the next lease ends it and does not
+/// wait for its expiry.
+#[test]
+fn a_lease_that_could_not_leave_is_ended_by_the_next() {
+    let p = Project::with_rules("gpu 1h 0s 30m\n");
+    p.start();
+    let a = p.ask_mode("x");
+    p.wait_state(&a, "held");
+    let rules = p
+        .root()
+        .join(".decree/machines/gpu_lease/scripts/resources");
+    let good = fs::read_to_string(&rules).unwrap();
+    fs::write(&rules, "gpu soon\n").unwrap();
+    p.send(&a, "release");
+    p.wait_finished(&a, "failed");
+    assert!(
+        p.log(&a).contains("max_lease `soon` for `gpu`"),
+        "{}",
+        p.log(&a)
+    );
+    assert_eq!(p.info(&a)["state"], "held");
+    fs::write(&rules, good).unwrap();
+    let b = p.ask_mode("x");
+    p.wait_state(&b, "held");
+    assert_eq!(p.info(&a)["state"], "failed");
+    assert!(p.info(&a)["ended"].is_string());
+    p.send(&b, "release");
+    p.wait_finished(&b, "done");
+    p.stop();
+}
+
+/// AC: after a reboot of the host the mode is unknown: a lease for the mode the resource was
+/// in swaps again, since what the last swap started is gone.
+#[test]
+fn a_reboot_makes_the_mode_unknown() {
+    let p = Project::with_rules("gpu 20s 0s 30m\n");
+    p.start();
+    let a = p.ask_mode("x");
+    p.wait_state(&a, "held");
+    p.send(&a, "release");
+    p.wait_finished(&a, "done");
+    let boot = p.lease_dir().join("leases/gpu/boot");
+    fs::write(&boot, "00000000-0000-0000-0000-000000000000\n").unwrap();
+    let b = p.ask_mode("x");
+    p.wait_state(&b, "held");
+    assert_eq!(p.swaps(), vec!["\"\" -> x", "\"\" -> x"]);
+    // Swapped in this boot: known again.
+    p.send(&b, "release");
+    p.wait_finished(&b, "done");
+    let c = p.ask_mode("x");
+    p.wait_state(&c, "held");
+    assert_eq!(p.swaps().len(), 2);
+    p.send(&c, "release");
+    p.wait_finished(&c, "done");
+    p.stop();
+}
+
+/// AC: a swap that runs past the resource's `swap_timeout` is stopped, with what it started,
+/// and its lease fails, saying so.
+#[test]
+fn a_swap_past_its_timeout_fails_the_lease() {
+    let p = Project::with_rules("gpu 20s 0s 30m * 1 1s\n");
+    fs::write(
+        p.root()
+            .join(".decree/machines/gpu_lease/scripts/swap/gpu.sh"),
+        "sleep 60 & echo $! > \"$DECREE_STATE_DIR/child\"\nwait\n",
+    )
+    .unwrap();
+    p.start();
+    let a = p.ask_mode("x");
+    p.wait_finished(&a, "failed");
+    assert!(
+        p.log(&a).contains("it ran for its swap_timeout, 1s"),
+        "{}",
+        p.log(&a)
+    );
+    assert_eq!(p.info(&a)["state"], "failed");
+    let child = fs::read_to_string(p.lease_dir().join("child")).unwrap();
+    let stat = fs::read_to_string(format!("/proc/{}/stat", child.trim())).unwrap_or_default();
+    assert!(
+        stat.is_empty() || stat.contains(") Z "),
+        "the swap's child is still running: {stat}"
+    );
+    p.stop();
+}
+
+/// AC: a `swap_timeout` that is not a duration fails the lease, naming it.
+#[test]
+fn a_bad_swap_timeout_fails_naming_it() {
+    let p = Project::with_rules("gpu 3s 1s 4s * 1 soon\n");
+    let a = p.ask_mode("x");
+    let _ = p.decree(&["daemon", "--once"]).output().unwrap();
+    assert_eq!(p.state(&a), ("finished".into(), "failed".into()));
+    assert!(
+        p.log(&a)
+            .contains("swap_timeout `soon` for `gpu` is not a duration"),
+        "{}",
+        p.log(&a)
+    );
+}
+
+/// AC: `scripts/settle/<resource>.sh` runs once for each lease that is over, with its mode,
+/// id and how it ended, after the resource was given back; a refused request settles nothing.
+#[test]
+fn a_settle_script_runs_when_a_lease_is_over() {
+    let p = Project::with_rules("gpu 20s 0s 30m\n");
+    let dir = p.root().join(".decree/machines/gpu_lease/scripts/settle");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("gpu.sh"),
+        "echo \"$LEASE_RESOURCE $1 $2 $3 $(cat \"$DECREE_STATE_DIR/leases/gpu/holder\" | grep -c \"$2\")\" \
+         >> \"$DECREE_STATE_DIR/settled\"\n",
+    )
+    .unwrap();
+    p.start();
+    let a = p.ask_mode("x");
+    p.wait_state(&a, "held");
+    let b = p.ask_mode("x");
+    p.wait_state(&b, "waiting");
+    p.send(&b, "release");
+    p.wait_finished(&b, "done");
+    p.send(&a, "release");
+    p.wait_finished(&a, "done");
+    let z = p.ask_mode("z");
+    p.wait_finished(&z, "failed");
+    let bad = p.ask(&["resource=none", "mode=x"]);
+    p.wait_finished(&bad, "failed");
+    assert_eq!(
+        fs::read_to_string(p.lease_dir().join("settled")).unwrap(),
+        format!("gpu x {b} cancelled 0\ngpu x {a} released 0\ngpu z {z} failed 0\n")
+    );
+    p.stop();
+}
+
 /// AC: a `holders` that is not a whole number from 1 fails the lease, naming it.
 #[test]
 fn a_bad_holders_fails_naming_it() {
@@ -1167,6 +1330,18 @@ fn a_change_wakes_only_the_lease_next_to_go() {
         p.wait_finished(id, "done");
     }
     for id in &line {
+        // The wake is a reply `decree reply` queued, with an id as every message has.
+        let received = p.run_json(id)["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|e| e["type"] == "received")
+            .cloned()
+            .unwrap();
+        assert!(
+            !received.to_string().contains("lease-again"),
+            "{received} was written into inbox/ by hand"
+        );
         let turns = p.run_json(id)["events"]
             .as_array()
             .into_iter()

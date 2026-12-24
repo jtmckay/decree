@@ -20,8 +20,8 @@ scripts:
     # is `run_finished`) whose `run_finished` is older than PRUNE_OLDER_THAN, a duration
     # (30d, 12h, 90m, 90s; default 30d), and its files in .decree/attention/ and .decree/open/. Never deleted:
     # a run that is not finished; a child run (its message.md has `parent`) whose parent still
-    # exists and is not finished, since the parent may still read it; a run whose .lock names
-    # a live process. Machines' state/ folders are never touched. With PRUNE_DRY_RUN=1 it
+    # exists and is not finished, since the parent may still read it; a run a
+    # process holds, by the flock on its .lock. Machines' state/ folders are never touched. With PRUNE_DRY_RUN=1 it
     # lists what it would delete and deletes nothing.
     set -euo pipefail
     age=${PRUNE_OLDER_THAN:-30d}
@@ -36,6 +36,16 @@ scripts:
     cutoff=$(($(date +%s) - seconds))
     runs=.decree/runs
     finished() { tail -n 1 "${runs}/$1/events.jsonl" 2>/dev/null | jq -e 'select(.type == "run_finished")' >/dev/null 2>&1; }
+    # Whether a decree process holds the run in folder $1: it keeps an exclusive flock on .lock,
+    # which the kernel drops when it ends. Without flock(1), whether the process the file names
+    # (`<pid> <token>`) lives.
+    held() {
+      local pid=""
+      [ -f "$1.lock" ] || return 1
+      if command -v flock >/dev/null; then ! flock -sn "$1.lock" true; return; fi
+      read -r pid _ <"$1.lock" || true
+      [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null
+    }
     pruned=0
     for dir in "${runs}"/*/; do
       [ -d "${dir}" ] || continue
@@ -48,9 +58,7 @@ scripts:
       if [ -n "${parent}" ] && [ -d "${runs}/${parent}" ] && ! finished "${parent}"; then
         continue
       fi
-      if [ -f "${dir}.lock" ] && kill -0 "$(cat "${dir}.lock" 2>/dev/null || echo 0)" 2>/dev/null; then
-        continue
-      fi
+      if held "${dir}"; then continue; fi
       machine=$(tail -n 1 "${dir}events.jsonl" | jq -r '.machine')
       state=$(tail -n 1 "${dir}events.jsonl" | jq -r '.state')
       if [ "${PRUNE_DRY_RUN:-}" = 1 ]; then

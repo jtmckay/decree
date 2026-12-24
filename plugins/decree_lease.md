@@ -20,7 +20,7 @@ machine:
       type: string
       default: ''
   state_files:
-    leases: 'One folder per resource: queue (the leases waiting, with when each asked), holder (one line per lease that holds it, with its mode and expiry), mode (what the resource is set up for), mode_since (when that mode was swapped in, for max_wait), free_since (when it was last given back) and lock. turn, swap, renew and leave read and write it, each under flock.'
+    leases: 'One folder per resource: queue (the leases waiting, with when each asked), holder (one line per lease that holds it, with its mode and expiry), mode (what the resource is set up for), boot (which boot of this host it was set up in), mode_since (when that mode was swapped in, for max_wait), free_since (when it was last given back) and lock. turn, swap, renew and leave read and write it, each under flock.'
     status: 'What anyone may read to check on a lease or a resource, rewritten under the lock after every change: leases/<lease id>.json ({run, resource, mode, holder, asked, state, position, expires, ended}; state waiting, swapping, granted (set up for its mode; its callback, if any, being told), held, released, expired, failed or cancelled; kept a day after it ends) and resources/<resource>.json ({resource, mode, mode_since, free_since, holders, queue, updated}). Not committed.'
   initial: turn
   states:
@@ -52,11 +52,8 @@ machine:
           description: Refused while the lease is not held yet; the log says so.
         error: turn
     swap:
-      description: Puts the resource into this lease's mode with scripts/swap/<resource>.sh, a step with a timeout because unloading a model can take minutes; its failure fails the lease and leaves the mode unknown. Then the hold starts.
-      invoke:
-        script:
-          name: swap
-          timeout: 30m
+      description: Puts the resource into this lease's mode with scripts/swap/<resource>.sh, for at most the resource's swap_timeout because unloading a model can take minutes; its failure fails the lease and leaves the mode unknown. Then the hold starts.
+      invoke: swap
       transitions:
         done: callback
     callback:
@@ -154,6 +151,8 @@ scripts:
     #               holders): <lease id> <mode> <expiry, ms> <swapping|granted|held>;
     #               empty or absent when nobody holds it
     #   mode        what the resource is set up for; empty when unknown
+    #   boot        the boot of this host the mode was set in: after a reboot the mode is
+    #               unknown, since what the swap started is gone
     #   free_since  when the resource was last given back, ms
     #   mode_since  when the current mode was swapped in, ms (max_wait's slice starts there)
     # What anyone may read, in $DECREE_STATE_DIR/status/, rewritten under the lock after
@@ -225,24 +224,26 @@ scripts:
 
     # The rules' lines, comments and blank lines removed.
     rules() { [ -f "$lease_rules" ] || return 0; sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$lease_rules"; }
-    # Every resource there is: "<name> <max_lease> <linger> <max_wait> <modes>", the defaults
-    # filled in, modes being a,b or * (any).
-    table() { rules | awk '{ if (NF < 3) $3 = "5s"; if (NF < 4) $4 = "30m"; if (NF < 5) $5 = "*"; if (NF < 6) $6 = 1; print }'; }
+    # Every resource there is: "<name> <max_lease> <linger> <max_wait> <modes> <holders>
+    # <swap_timeout>", the defaults filled in, modes being a,b or * (any).
+    table() { rules | awk '{ if (NF < 3) $3 = "5s"; if (NF < 4) $4 = "30m"; if (NF < 5) $5 = "*"; if (NF < 6) $6 = 1; if (NF < 7) $7 = "30m"; print }'; }
     resource_names() { local n; n="$(table | awk '{ print $1 }' | paste -sd ' ' -)"; echo "${n:-none}"; }
 
     # Makes $1 the resource this script works on, or fails naming the problem. Sets res,
-    # modes_, max_holders, max_lease_ms, linger_ms, max_wait_ms, dur_ms_ (capped), capped and dir.
+    # modes_, max_holders, max_lease_ms, linger_ms, max_wait_ms, swap_timeout, dur_ms_ (capped),
+    # capped and dir.
     use_resource() {
       res="$1"
       local line name max linger wait extra
       line="$(table | awk -v r="$res" '$1 == r { print; exit }')"
       [ -n "$line" ] || die "unknown resource \`$res\`. The resources are: $(resource_names) (in $(rel "$lease_rules"))."
-      read -r name max linger wait modes_ max_holders extra <<<"$line"
-      [ -z "$extra" ] || die "$(rel "$lease_rules"): the line for \`$res\` has more than <name> <max_lease> <linger> <max_wait> [modes] [holders]"
+      read -r name max linger wait modes_ max_holders swap_timeout extra <<<"$line"
+      [ -z "$extra" ] || die "$(rel "$lease_rules"): the line for \`$res\` has more than <name> <max_lease> <linger> <max_wait> [modes] [holders] [swap_timeout]"
       [[ "$max_holders" =~ ^[1-9][0-9]{0,5}$ ]] || die "$(rel "$lease_rules"): holders \`$max_holders\` for \`$res\` is not a whole number from 1"
       max_lease_ms="$(dur_ms "$max")" || die "$(rel "$lease_rules"): max_lease \`$max\` for \`$res\` is not a duration such as 15m"
       linger_ms="$(dur_ms "$linger")" || die "$(rel "$lease_rules"): linger \`$linger\` for \`$res\` is not a duration such as 5s"
       max_wait_ms="$(dur_ms "$wait")" || die "$(rel "$lease_rules"): max_wait \`$wait\` for \`$res\` is not a duration such as 30m"
+      [[ "$(dur_ms "$swap_timeout")" =~ ^[1-9] ]] || die "$(rel "$lease_rules"): swap_timeout \`$swap_timeout\` for \`$res\` is not a duration such as 30m"
       dur_ms_="$max_lease_ms"
       capped=""
       if [ -n "${DECREE_DATA_DURATION:-}" ]; then
@@ -319,11 +320,14 @@ scripts:
           [ -n "$same" ] || same="$id"
         else
           [ -n "$other" ] || other="$id"
+          # A shared resource is a fair shared lock: whoever asks after a lease in another
+          # mode goes after it, so the holders drain instead of being joined for ever.
+          (( max_holders == 1 )) || break
         fi
       done < <(sort -n "$dir/queue")
       if [ -n "$cur" ] && [ -n "$other" ] && (( now - since > max_wait_ms )); then echo "$other"
       elif [ -n "$same" ]; then echo "$same"
-      elif [ -n "$cur" ] && (( now < free + linger_ms )); then echo ""
+      elif [ -n "$cur" ] && (( now < free + linger_ms )) && { (( max_holders == 1 )) || [ -z "$other" ]; }; then echo ""
       else echo "$oldest"
       fi
     }
@@ -332,12 +336,12 @@ scripts:
     # names, or, while the resource lingers, the one it will name when the linger ends, so
     # it looks again then), when its run is live and has no reply queued yet. Nobody is
     # woken while the holders are full, swapping, or in a mode the picked lease is not in:
-    # the next change wakes it. A dead lease pick names leaves the line here. Written into
-    # inbox/ directly, not with decree reply, which refuses a run not waiting at that moment:
-    # a reply to a run executing now is delivered once it waits. One lease at a time, as a
+    # the next change wakes it. A dead lease pick names leaves the line here. A
+    # reply to a run executing now is delivered once it waits; one decree refuses, since the
+    # run ended meanwhile, is logged, and the line looks again at its backstop. One lease at a time, as a
     # condition variable's signal, not a broadcast: each change costs one turn.
     wake() {
-      local now n=0 held_mode="" swapping="" id m exp phase next f
+      local now n=0 held_mode="" swapping="" id m exp phase next
       now="$(now_ms)"
       while read -r id m exp phase; do
         [ -n "$id" ] || continue
@@ -363,9 +367,8 @@ scripts:
       for q in .decree/inbox/*.md; do
         grep -qsx "to: $next" "$q" && grep -qsx "event: again" "$q" && return 0
       done
-      f=".decree/inbox/lease-again-$next-$now"
-      printf -- '---\nto: %s\nevent: again\n---\nThe line for %s changed.\n' "$next" "$res" > "$f.tmp"
-      mv "$f.tmp" "$f.md"
+      "$decree_bin" reply "$next" again -m "The line for $res changed." >/dev/null \
+        || say "wake failed resource=$res lease=$next" >&2
     }
 
     # An instant in ms, as RFC 3339, in jq.
@@ -442,8 +445,21 @@ scripts:
       mv "$dir/holder.new" "$dir/holder"
       [ -s "$dir/holder" ] || set_free "$2"
     }
-    current_mode() { [ -s "$dir/mode" ] && cat "$dir/mode" || true; }
-    set_mode() { printf '%s\n' "$1" > "$dir/mode.new"; mv "$dir/mode.new" "$dir/mode"; }
+    # This boot of the host; empty where the system does not say, and then no reboot is seen.
+    boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || sysctl -n kern.bootsessionuuid 2>/dev/null || true; }
+    # The mode the resource is in; nothing when unknown, or set before the host last started.
+    current_mode() {
+      [ -s "$dir/mode" ] || return 0
+      [ ! -s "$dir/boot" ] || [ "$(cat "$dir/boot")" = "$(boot_id)" ] || return 0
+      cat "$dir/mode"
+    }
+    # The boot first: a crash between the two leaves an old mode of this boot, never a new
+    # boot's name on what an earlier one set up, since the mode is emptied before a swap.
+    set_mode() {
+      if [ -z "$1" ]; then : > "$dir/mode"; return 0; fi
+      boot_id > "$dir/boot"
+      printf '%s\n' "$1" > "$dir/mode.new"; mv "$dir/mode.new" "$dir/mode"
+    }
     set_free() { echo "$1" > "$dir/free_since"; }
     unqueue() { grep -v " $1 " "$dir/queue" > "$dir/queue.new" || true; mv "$dir/queue.new" "$dir/queue"; }
 
@@ -482,14 +498,48 @@ scripts:
         --arg state "$1" --arg now "$(now_ms)" "$f")"
       put "$f" "$doc"
     }
+
+    # Ends each lease whose run is over but which never left (its leave failed, or its run
+    # was deleted): out of the line and the holders, its status over. Under the lock. A run
+    # still leaving has no `run_finished` yet and is left alone, as is an interrupted one,
+    # which a retry may continue.
+    sweep() {
+      local f id last over was m exp phase
+      while read -r f; do
+        id="$(basename "$f" .json)"
+        [ "$id" != "$me" ] || continue
+        over=expired
+        if [ -d ".decree/runs/$id" ]; then
+          last="$(tail -n 1 ".decree/runs/$id/events.jsonl" 2>/dev/null || true)"
+          [[ "$last" == *'"run_finished"'* ]] || continue
+          [ "$(jq -r '.type' <<<"$last" 2>/dev/null)" = run_finished ] || continue
+          [ "$(jq -r '.state' <<<"$last")" != failed ] || over=failed
+        fi
+        was="$(jq -r '.state' "$f")"
+        [ "$over" = failed ] || [ "$was" != waiting ] || over=cancelled
+        unqueue "$id"
+        read -r _ m exp phase < <(awk -v id="$id" '$1 == id { print; exit }' "$dir/holder" 2>/dev/null) || phase=""
+        if [ -n "$phase" ]; then
+          drop_holder "$id" "$(now_ms)"
+          [ "$phase" != swapping ] || set_mode ""
+        fi
+        end_info "$over" "$id"
+        say "sweep resource=$res lease=$id state=$over reason=\"its run is over and never gave it back\""
+      done < <(find "$status_dir/leases" -name '*.json' -exec jq -r --arg res "$res" \
+        'select((.ended | not) and .resource == $res) | input_filename' {} + 2>/dev/null)
+      return 0
+    }
   leave.sh: |
     #!/usr/bin/env bash
     # The lease is over (done or failed): it leaves the line, and if it holds the resource it
     # gives it back, which starts the linger. A lease that failed while swapping
-    # leaves the mode unknown, so the next lease swaps again. Safe to re-run.
+    # leaves the mode unknown, so the next lease swaps again. Then the resource's own
+    # scripts/settle/<resource>.sh runs, if there is one. Safe to re-run.
     set -euo pipefail
     . ".decree/machines/${DECREE_MACHINE}/scripts/lease.sh"
-    ( load ) >/dev/null 2>&1 || exit 0   # a request that never named a real resource holds nothing
+    # turn writes lease.asked once the request is found good, before it joins the line: a
+    # lease without one holds nothing. Any other failure here is one, and fails the run.
+    [ -f "$DECREE_RUN_DIR/lease.asked" ] || exit 0
     load
     give_back() {
       local was_queued=""
@@ -519,12 +569,21 @@ scripts:
       done < <(find "$status_dir/leases" -name '*.json' -mmin +1440 2>/dev/null)
       return 0
     }
-    locked give_back
+    leave() { give_back; sweep; }
+    locked leave
     # Out of the line and the holders, nobody wakes it again: a wake still queued for it
     # would reach a finished run and be rejected, so it is taken back.
     for q in .decree/inbox/*.md; do
       if grep -qsx "to: $me" "$q" && grep -qsx "event: again" "$q"; then rm -f "$q"; fi
     done
+    # The resource's own step once a lease on it is over, outside the lock: the next lease
+    # may hold it already.
+    settle=".decree/machines/${DECREE_MACHINE}/scripts/settle/${res}.sh"
+    if [ -f "$settle" ] && [ -f "$(lease_file "$me")" ]; then
+      ended="$(jq -r '.state' "$(lease_file "$me")")"
+      say "settle $(ids "$mode" "$me") state=$ended script=$(rel "$settle")"
+      LEASE_RESOURCE="$res" bash "$settle" "$mode" "$me" "$ended"
+    fi
   renew.sh: |
     #!/usr/bin/env bash
     # renew: a held lease gets its duration again from now (etcd's keepalive), but only while
@@ -582,11 +641,12 @@ scripts:
     # kind    name    version   source
     command   bash
     command   flock
+    command   timeout
     command   jq
     command   curl
   resources: |
     # The resources leases are for, one per line:
-    #   <name> <max_lease> <linger> <max_wait> [modes] [holders]
+    #   <name> <max_lease> <linger> <max_wait> [modes] [holders] [swap_timeout]
     #   name       one word: what a lease asks for with the param resource.
     #   max_lease  the longest a lease holds it; a lease's duration is capped at it, and one
     #              asked for without a duration lasts this long.
@@ -603,20 +663,25 @@ scripts:
     #   holders    how many leases may hold it at once, all in its current mode (default 1):
     #              while it is held, a lease in that mode joins without a swap until there
     #              are this many; a lease in another mode waits until all of them are done.
+    #              Once one waits, a lease that asks after it joins no more: it goes after it.
+    #   swap_timeout  how long swap/<name>.sh may take (default 30m); then it is stopped and
+    #              the lease fails.
     # Durations are decree's: a whole number and s, m, h or d. To put a resource into a mode,
     # write swap/<name>.sh beside this file: lease runs it with bash as
-    # `swap/<name>.sh <from> <to>`. decree_lease ships none of either and is never edited:
-    # a project's own plugin that extends decree_lease holds both, as its scripts/resources
-    # and scripts/swap/<name>.sh. For example:
+    # `swap/<name>.sh <from> <to>`. To do something each time a lease is over, write
+    # settle/<name>.sh: it runs as `settle/<name>.sh <mode> <lease id> <state>`, the state being
+    # released, expired, failed or cancelled. decree_lease ships none of these and is never
+    # edited: a project's own plugin that extends decree_lease holds them, as its
+    # scripts/resources, scripts/swap/<name>.sh and scripts/settle/<name>.sh. For example:
     #
     # box1  15m  5s  30m  draft,final
-    # box2  15m  5s  30m  *            4
+    # box2  15m  5s  30m  *            4  10m
   swap.sh: |
     #!/usr/bin/env bash
     # The lease was granted: put the resource into its mode, then start the hold. A swap runs
     # the machine's scripts/swap/<resource>.sh <from> <to> with bash (<from> empty when
     # unknown), with LEASE_RESOURCE set. No script means there is nothing to do, and a lease
-    # for the mode already set needs none.
+    # for the mode already set needs none. It has the resource's swap_timeout to finish.
     # While the swap runs, the lease's expiry is kept a duration ahead every second, so if
     # this run is interrupted the resource frees one duration later. If the swap fails, the
     # lease fails and the mode is unknown (leave clears the holder).
@@ -638,12 +703,19 @@ scripts:
       beat() { read_holder; [ "$h_id" != "$me" ] || write_holder "$me" "$mode" $(( $(now_ms) + dur_ms_ )) swapping; }
       ( while sleep 1; do locked beat; done ) </dev/null >/dev/null 2>&1 &
       heart=$!
-      rc=0
-      LEASE_RESOURCE="$res" bash "$script" "$from" "$mode" || rc=$?
+      rc=0 why=""
+      # In this process group (--foreground), so stopping this step stops the swap too.
+      LEASE_RESOURCE="$res" timeout --foreground --kill-after=10s "$swap_timeout" bash "$script" "$from" "$mode" || rc=$?
       kill "$heart" 2>/dev/null || true
       wait "$heart" 2>/dev/null || true
       if (( rc != 0 )); then
-        say "swap failed $(ids "$mode" "$me") from=${from:-unknown} to=$mode exit=$rc" >&2
+        if (( rc == 124 || rc == 137 )); then
+          why=" reason=\"stopped: it ran for its swap_timeout, $swap_timeout\""
+          # What the script had started goes with it: the rest of this step's process group.
+          trap '' TERM
+          kill -TERM 0
+        fi
+        say "swap failed $(ids "$mode" "$me") from=${from:-unknown} to=$mode exit=$rc$why" >&2
         exit 1
       fi
     fi
@@ -684,7 +756,10 @@ scripts:
     #      current mode goes on however long it has run.
     #   5. while the resource is held, the oldest lease waiting in the held mode joins the
     #      holders, no swap, as long as there are fewer than holders of them, nobody is
-    #      swapping, and 4 does not pick another mode; any other lease waits for all of them.
+    #      swapping, and 4 does not pick another mode; any other lease waits for all of them;
+    #   6. where holders is more than 1, a lease goes after every lease in another mode that
+    #      asked before it: once another mode waits, nobody new joins, the holders drain, and
+    #      it goes next, with no linger.
     # A holder past its expiry holds nothing: its lease is ended here when its run is finished or
     # interrupted (a live run's deadline ends it). Names granted, wait, held or expired;
     # fails at once on a bad request, naming the problem and the resources there are. On
@@ -746,6 +821,7 @@ scripts:
       fi
       grep -q " $me " "$dir/queue" || echo "$asked $me $mode" >> "$dir/queue"
       open_status "$asked"
+      sweep
       # Every other holder: one past its expiry whose run is over holds nothing and is
       # dropped here; a live one, even past its expiry, still counts until its held wait's
       # deadline ends it, since a renewal it queued before the expiry still wins.
@@ -783,8 +859,9 @@ scripts:
       if [ "$next" != "$me" ]; then wait_until "$now"; return 0; fi
       unqueue "$me"
       local cur; cur="$(current_mode)"
-      # A lease joining holders (n > 0) is in their mode, set already: it never swaps.
-      if [ "$cur" = "$mode" ] || (( n > 0 )); then phase=granted; else phase=swapping; fi
+      # A lease joining holders (n > 0) is in their mode, set already, so it does not swap,
+      # unless the host started again under them.
+      if [ "$cur" = "$mode" ]; then phase=granted; else phase=swapping; fi
       write_holder "$me" "$mode" $(( now + dur_ms_ )) "$phase"
       touch "$DECREE_RUN_DIR/lease.granted"
       say "grant $(ids "$mode" "$me") holder=\"$holder_name\" waited_ms=$(( now - asked )) from=${cur:-unknown}$( (( max_holders == 1 )) || echo " holders=$((n + 1))/$max_holders")"
@@ -800,12 +877,12 @@ A lease is a decree run of this machine, and its run id is the lease's id. Nothi
 
 ## What it needs
 
-- `bash`, `flock` (util-linux) and `jq`, listed in `machines/decree_lease/scripts/requirements`, so `decree_infra`'s `run.sh check` checks them.
+- `bash`, `flock` (util-linux), `timeout` (coreutils), `jq` and `curl`, listed in `machines/decree_lease/scripts/requirements`, so `decree_infra`'s `run.sh check` checks them.
 - `decree daemon` running: a waiting lease looks again only when it is the one the rules would pick next after a change to its line (a lease leaves the line or the holders, or is granted, and wakes that one alone) or when time alone could change the pick (a holder's expiry, the linger's end, the mode's slice), and at least every 60 to 75 s; a held one waits, without looking, until its expiry. Both are the deadlines of their waits (`timeout_at`). `decree daemon --once` keeps going through both, until no lease is left waiting or held. Those waits are timers, not questions for a person (`attention: false`), so a lease never puts a file in `.decree/attention/`.
 
 ## Adding it
 
-A plugin of the project's own that extends `decree_lease`, `gpu_lease.md`, holds the rules (`scripts/resources`) and a swap script per resource (`scripts/swap/<resource>.sh`):
+A plugin of the project's own that extends `decree_lease`, `gpu_lease.md`, holds the rules (`scripts/resources`), a swap script per resource (`scripts/swap/<resource>.sh`) and, where one is wanted, a settle script (`scripts/settle/<resource>.sh`):
 
 ```yaml
 ---
@@ -813,9 +890,9 @@ name: gpu_lease
 extends: decree_lease
 scripts:
   resources: |
-    # name  max_lease  linger  max_wait  modes        holders
+    # name  max_lease  linger  max_wait  modes        holders  swap_timeout
     box1    15m        5s      30m       draft,final
-    box2    15m        5s      30m       llm,image    4
+    box2    15m        5s      30m       llm,image    4        10m
   swap/box1.sh: |
     #!/usr/bin/env bash
     # Put box1 into mode $2 (it is in $1, empty when unknown).
@@ -837,9 +914,9 @@ Both are installed in full: `machines/decree_lease/` and `machines/gpu_lease/`, 
 `scripts/resources` lists the resources, one per line, `#` for comments. `decree_lease` ships it with no resources and the format in its comments.
 
 ```text
-# name  max_lease  linger  max_wait  modes        holders
+# name  max_lease  linger  max_wait  modes        holders  swap_timeout
 box1    15m        5s      30m       draft,final
-box2    15m        5s      30m       llm,image    4
+box2    15m        5s      30m       llm,image    4        10m
 ```
 
 - `name`: one word, what a lease asks for.
@@ -847,11 +924,14 @@ box2    15m        5s      30m       llm,image    4
 - `linger` (default `5s`): after a lease gives the resource back and none waits in its mode, the resource stays in that mode this long, so a lease for it asked for meanwhile goes without a swap.
 - `max_wait` (default `30m`): a time slice per mode, counted from when the mode was swapped in. Once the resource has been in its mode longer than this and a lease for another mode waits, no more leases in the current mode are granted and the resource does not linger: when it is next free, the oldest lease for another mode goes and its mode is swapped in. While no lease for another mode waits, the current mode goes on however long it has run. The lease holding the resource when the slice runs out keeps it until it is released or expires (a renewal is refused while another lease waits), so a lease for another mode waits at most `max_wait` + `max_lease` + one swap after its mode was swapped out.
 - `modes` (optional): the modes a lease may ask for, comma-separated. A lease for any other fails at once, naming the modes there are. Without it, or with `*`, any mode goes.
-- `holders` (optional, default `1`): how many leases may hold the resource at once, all in the mode it is in. With `box2` above, up to four `llm` leases hold it together; a fifth `llm` lease waits for one of them, and an `image` lease waits until every `llm` lease is done, then swaps. A lease joining the holders never swaps, and none joins while the first is still swapping. It is a shared lock per mode, an exclusive one across modes.
+- `holders` (optional, default `1`): how many leases may hold the resource at once, all in the mode it is in. With `box2` above, up to four `llm` leases hold it together; a fifth `llm` lease waits for one of them, and an `image` lease waits until every `llm` lease is done, then swaps. A lease joining the holders never swaps, and none joins while the first is still swapping. Once a lease in another mode waits, a lease that asks after it no longer joins: the holders drain, though the resource then has room, and the other mode goes next. It is a fair shared lock per mode, an exclusive one across modes. The cost is a swap each time the mode asked for changes, so with leases in two modes always arriving, `holders` above 1 swaps more often than `holders` 1 does.
+- `swap_timeout` (optional, default `30m`): how long the swap script may take. Then it is stopped, with what it started, and its lease fails.
 
 Durations are decree's: `15m`, `5s`, `2h`.
 
-To put a resource into a mode, add `scripts/swap/<name>.sh` to the same plugin. decree_lease runs it with bash, with the current mode (empty when unknown) and the mode wanted, `swap/box1.sh <from> <to>`, and `LEASE_RESOURCE` set, as a step with a 30-minute timeout. With no script, there is nothing to do. If a swap fails, its lease fails, the mode becomes unknown, and the next lease swaps again. [docs/services.md](https://github.com/jtmckay/decree/blob/main/docs/services.md) shows swaps that unload one model server's models before another's load.
+To put a resource into a mode, add `scripts/swap/<name>.sh` to the same plugin. decree_lease runs it with bash, with the current mode (empty when unknown) and the mode wanted, `swap/box1.sh <from> <to>`, and `LEASE_RESOURCE` set, for at most the resource's `swap_timeout`. With no script, there is nothing to do. If a swap fails, its lease fails, the mode becomes unknown, and the next lease swaps again. The mode is unknown after a reboot of the host too, since what the swap started is gone: the next lease swaps, even to the mode the resource was in (decree_lease keeps the kernel's boot id beside the mode; where the system gives none, no reboot is seen). [docs/services.md](https://github.com/jtmckay/decree/blob/main/docs/services.md) shows swaps that unload one model server's models before another's load.
+
+To do something each time a lease is over (stop what it left running, tell somebody), add `scripts/settle/<name>.sh`. It runs with bash as `settle/box1.sh <mode> <lease id> <state>`, with `LEASE_RESOURCE` set, once the lease has given the resource back, `<state>` being `released`, `expired`, `failed` or `cancelled` (a lease that left the line before it was held). The next lease may hold the resource by then. If it fails, the lease's run ends `failed`, and it runs once more as the run does, so write it to be safe to run again. A request refused at once has no lease and settles nothing.
 
 ## Asking for a lease
 
@@ -885,6 +965,8 @@ cat ".decree/machines/gpu_lease/state/status/leases/$id.json"
 | `expired` | Its time ran out. |
 | `failed` | Its swap or its callback failed; the resource was given back. |
 | `cancelled` | It left the line before it was held, or its run stopped while it waited. |
+
+A lease whose run ended without giving the resource back (its last step failed, or its run was deleted) is ended by the next lease that asks for the resource or leaves it, `failed`, `cancelled` or `expired`, and holds nothing from then on.
 
 The lease holds the resource while `state` is `granted` or `held` and the time is before `expires`, so a client reads it once when the hold starts and knows it has the resource until then, or until it releases it; it does not have to look again. A renewal that is granted moves `expires`; a refused one leaves it. The file is written as the lease first joins the line, rewritten after every change to its resource, and kept a day after the lease ends. A request that fails at once (an unknown resource, a bad mode) never joins the line and has no file: its run is `failed` (`decree status "$id" --format json` says why).
 
@@ -923,6 +1005,7 @@ Per resource, one mode at a time, and at most `holders` leases holding it in tha
 3. After the linger, or with no mode set yet, the oldest waiting lease goes, and its mode is swapped in.
 4. Once the resource has been in its current mode longer than `max_wait` (counted from the swap that put it in) and a lease for another mode waits, that mode gets no more grants and does not linger: the oldest lease for another mode goes next. This is the time slice (quantum) of round-robin scheduling: a mode that was just swapped in serves its own leases until its slice is used up.
 5. While the resource is held and has room (fewer than `holders` hold it), the oldest lease waiting in the held mode joins at once, without a swap, unless 4 has picked another mode; then the holders drain, and the other mode goes.
+6. Where `holders` is more than 1, a lease goes after every lease in another mode that asked before it, held or free, with no linger: once another mode waits, nobody new joins.
 
 ## What it logs
 
