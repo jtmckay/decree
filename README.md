@@ -35,9 +35,7 @@ Decisions are states of their own, cheapest first: a deterministic `check`, then
 curl -fsSL https://raw.githubusercontent.com/jtmckay/decree/main/install.sh | sh
 ```
 
-This installs the newest stable release (never a beta or release candidate while there is a stable one) as a static Linux x86-64 binary in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.3`. Elsewhere (macOS, ARM), build it from crates.io with `cargo install decree`, or from a tag: `cargo install --git https://github.com/jtmckay/decree --tag v0.6.3`.
-
-decree runs on Linux and macOS.
+This installs the newest stable release (never a beta or release candidate while there is a stable one) for Linux or macOS, x86-64 or ARM, in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.3`. Releases before 0.6.4 have a binary for Linux x86-64 only. To build it yourself: `cargo install decree`, or from a tag, `cargo install --git https://github.com/jtmckay/decree --tag v0.6.3`.
 
 **Coming from 0.4?** 0.5 is a rewrite, and there is no upgrade path or upgrade tool: finish pending 0.4 work with 0.4 first. 0.5 does not read a 0.4 `.decree/`; what changed is in the [changelog's 0.5.0 entry](CHANGELOG.md#050---2026-10-19).
 
@@ -53,67 +51,27 @@ Every command in this section runs as written, in order, in an empty directory.
 decree init
 ```
 
-This writes `.decree/`: the empty queues, a `.gitignore`, a `.env.example` (`AI_CLI`, which `--ai claude|copilot|opencode` sets), the official plugins `decree_ai`, `decree_order`, `decree_prune` and `decree_skill`, and the decree skill for Claude Code or Copilot. It asks nothing: it ends by listing the other official plugins and the line that adds one.
+This writes `.decree/`: the empty queues, a few default plugins, a `.gitignore` and a `.env.example`. It asks nothing, and needs no AI: if Claude Code, OpenCode or Copilot is on your `PATH` (or named with `--ai`), it adds the decree skill for those that read skills.
 
-**2. Add an official plugin.** A plugin is one machine and its scripts, kept in one file, `.decree/plugins/<name>.md` ([Plugins](docs/reference/plugins.md)). decree is built with its official plugins, so adding one needs no network:
-
-```bash
-decree list
-decree install decree_develop_rust
-```
-
-`decree install decree_develop_rust` copies it and what it extends and needs (`decree_develop`, `decree_infra`, `decree_ai`, `decree_order`) into `.decree/plugins/` and installs each into its folder, `.decree/machines/<name>/`. Commit `.decree/plugins/`, `.decree/system.md` and each machine's `graph.md`: `.decree/.gitignore` ignores the rest of what is installed. decree installs a plugin only when asked: in a fresh clone, after a pull that changes a plugin, or after upgrading decree, run `decree install` (`decree check` and `decree daemon --once` say when one is due), or start a deployed system with `decree install && decree daemon` to do it at each start.
-
-An official plugin's name starts with `decree_`, and only an official plugin's does. It is never edited in a project: `decree install` makes its file and its installed copy this decree's, and `decree check` fails (P3) while either is not. To change what one does, write a plugin of your own that extends it, holding only what you add or replace:
-
-```yaml
----
-name: app_develop
-extends: decree_develop_rust
-scripts:
-  conventions.md: |
-    # This project's conventions (implement, fix and verify follow them)
----
-# app_develop
-
-This project's develop.
-```
-
-`decree install .decree/plugins/app_develop.md` installs it as `machines/app_develop/`: its base's machine and scripts with your files on top, its base installed beside it. Send messages to `app_develop`. To change your plugin, edit its file and `decree install`, or edit its installed copy and keep the edit with `decree export app_develop`, which writes only what differs from the base; a run's `commit` exports for you, so what a run changes is in its one commit. An install never stops over a change: an installed copy edited in place, and a plugin file it replaces, go to `.decree/archive/` first. A plugin published at a URL says so with `source`, and `decree install --update` fetches it, shows the diff and asks before taking it.
-
-`decree_develop` implements a message with an AI agent, runs your checks and has the agent check the acceptance criteria; its own gate runs nothing, so a project uses a variant or its own plugin that extends it. `decree_develop_rust`, `decree_develop_node` and `decree_develop_react` extend it with a gate that already runs that ecosystem's checks (cargo fmt, clippy and test; the lockfile's package manager running `lint`, `typecheck`, `test`, and for React `build`) and conventions its prompts follow. Its scripts ask through the `decree_ai` plugin's `ai.sh`, which `decree install` brings along (the `ai` function, with a function per backend: it uses the run's `ai_cli` data, else `AI_CLI` in `.decree/.env`, else the first of `claude`, `opencode` and `copilot` on `PATH`; it waits out Claude's usage limit and logs every call in `.decree/ai-use.md`, as [The AI helper](docs/reference/scripts.md#the-ai-helper) says). It works in a git repository: a run starts only from a clean work tree, and a run that ends in `done` is one commit, titled with the message's first heading ([D63](docs/decisions.md#d63-one-commit-per-run-from-a-clean-tree)). Commit or stash your own changes before queuing work. A run that ends in `failed` keeps its changes in the work tree, and its file in `.decree/attention/` holds the queue, so no other run starts on them: `decree retry <id>` continues the run on its own work and removes the hold, or stash the changes and delete the file to set them aside. That folder has a file for every run that needs a person (failed, interrupted, or waiting for a reply), with the command that continues it; `decree daemon --once` and `decree status` point to it ([Attention](docs/reference/cli.md#attention), [D67](docs/decisions.md#d67-the-attention-folder-says-what-needs-a-person)). For divergent work, or to keep editing while runs go on, run decree in a git worktree you make: `git worktree add ../app-exp -b exp`, then `decree daemon --once` there. Each checkout has its own runs and inbox, and its branch its own `order.git.txt` records, so the two never meet until you merge. A worktree holds committed files only: copy `.decree/.env` (and any app `.env`) in, and run your infra plugin's `run.sh apply` (`.decree/machines/app_infra/scripts/run.sh apply`) there first.
-
-`decree_infra` changes the environment the project needs, the first time and every time after, through a plugin of your own that extends it (`app_infra`): the AI declares each resource in its `scripts/requirements` (`command python3`, `pip hypothesis 6.112.0`), and a script installs what is missing and checks every line, as Ansible applies a play. Nothing runs `sudo`; a step only you can do prints the command and fails until you run it. A develop plugin checks every `requirements` beside a machine's scripts before it starts, through its `decree_infra` need (`needs: [{decree_infra: app_infra}]` sends it to yours) ([Declared environment](docs/reference/scripts.md#declared-environment)).
-
-`decree_qa` (`decree install decree_qa`) tries to break the project and hands what breaks to a develop plugin. The AI lists the attack surface, writes chaos tests in `tests/chaos/` against the invariants in its `scripts/invariants.md`, using the wrenches in `scripts/wrenches.md` (bad input, repetition, interruption, full disks, corrupt state, …), and runs them. Triage marks each real bug's tests expected to fail and writes one report per root cause, stating the broken invariant and the expected behaviour and proposing no fix, and each report becomes a message for the plugin that meets its `decree_develop` need. QA never fixes code: a script fails the step if the AI changed anything outside the chaos tests. A plugin of your own that extends `decree_qa` sets `QA_RUN` in its `scripts/qa.sh` to the command that runs the chaos suite, holds your invariants, and maps the need to your develop plugin (`needs: [{decree_develop: app_develop}]`); add the suite to the gate once qa finds bugs, so a fixed bug whose test is still marked fails the gate ([D62](docs/decisions.md#d62-qa-finds-bugs-and-never-fixes-them)).
-
-The other official plugins are `decree_router` (the default router a `model` state asks), `decree_newsletter`, `decree_comfy` (renders on ComfyUI), `decree_develop_by_size` with its routers `decree_gliner_router` and `decree_llm_router`, `decree_lease` (one holder at a time for a GPU or another shared resource, batched by mode; a plugin of your own that extends it names the resources), `decree_registry` (where each service is, and which lease to get before using it); each plugin's file says what it needs and how to use it.
-
-**3. Write a script.** A script does one thing. Exit 0 is the event `done`, anything else is `error`. A machine's scripts live in its own folder, `.decree/machines/<name>/scripts/`.
+**2. Write a machine and run it.**
 
 ```bash
-mkdir -p .decree/machines/hello/scripts
-cat > .decree/machines/hello/scripts/greet.sh <<'EOF'
-#!/usr/bin/env bash
-echo "Hello from $DECREE_MACHINE: $(sed -n 's/^# //p' "$DECREE_MESSAGE" | head -n 1)"
-EOF
-cat > .decree/machines/hello/scripts/notify_person.sh <<'EOF'
-#!/usr/bin/env bash
-echo "$DECREE_QUESTION Reply with: decree reply $DECREE_WAIT_ID <event>"
-EOF
-chmod +x .decree/machines/hello/scripts/*.sh
+decree new hello
+decree run hello "Say hi"
 ```
 
-**4. Write a machine.** It names scripts, never paths: `greet` resolves to `.decree/machines/hello/scripts/greet*`. Editors that read SchemaStore apply the machine schema by path, so they complete keys and underline mistakes ([editors](docs/editors.md)).
+`decree new hello` writes two files that work as they are, for you to edit: `.decree/machines/hello/machine.yml`, which says in what order things happen, and `.decree/machines/hello/scripts/work.sh`, which does the work. A script does one thing: exit 0 is the event `done`, anything else is `error`. `decree run` gives the machine a message and shows the run from start to end.
+
+**3. Ask a person before it goes on.** Give the machine a second state, `approval`, that waits for a reply, and a script that tells someone it is waiting (here it only prints; yours might send a chat message):
 
 ```bash
 cat > .decree/machines/hello/machine.yml <<'EOF'
 name: hello
 description: Greet, ask a person to approve, then finish.
-initial: greet
+initial: work
 states:
-  greet:
-    invoke: greet
+  work:
+    invoke: work
     transitions: { done: approval }
   approval:
     invoke:
@@ -127,44 +85,41 @@ states:
   rejected: { final: true }
   failed:   { final: true }
 EOF
+cat > .decree/machines/hello/scripts/notify_person.sh <<'EOF'
+#!/usr/bin/env bash
+echo "$DECREE_QUESTION Reply with: decree reply $DECREE_WAIT_ID <event>"
+EOF
+chmod +x .decree/machines/hello/scripts/*.sh
+decree run hello "Say hi, if I may"
 ```
 
-**5. Queue a message.** `decree emit` writes a message for `hello` to `.decree/inbox/` and prints its run id; keep it to answer the run.
+In a terminal, `decree run` asks you the question and goes on with your answer. The machine names scripts, never paths: `work` is `.decree/machines/hello/scripts/work*`. Editors that read SchemaStore complete its keys and underline mistakes ([editors](docs/editors.md)).
+
+**4. Queue work, and answer later.** `decree run` is for trying a machine by hand. Everything else, such as another program, a schedule or a script, queues a message with `decree emit`, which prints the run's id:
 
 ```bash
 id=$(echo "# Say hello" | decree emit --machine hello)
-```
-
-**6. Keep, check, graph and run it.**
-
-```bash
-decree export hello
-decree check
-decree graph
 decree daemon --once
-```
-
-`decree export hello` keeps the machine you wrote as a plugin, `.decree/plugins/hello.md`, with the two scripts it runs, so it is committed. `decree check` validates every machine and queued message. `decree graph` writes a Mermaid diagram per machine to its folder, `.decree/machines/<name>/graph.md`. `decree daemon --once` runs `greet`, then pauses in `approval` and prints the `decree reply` commands that answer it.
-
-**7. Reply, and look at the record.**
-
-```bash
 decree reply "$id" approve
 decree daemon --once
-decree status
 decree status "$id"
 ```
 
-The reply is a message too: `decree reply` writes it to `inbox/`, and the next `decree daemon --once` delivers it. `decree status "$id"` shows the run's events: transitions, scripts with durations, the wait and the reply.
+`decree daemon --once` runs what is queued, then ends: `work` runs, and the run waits in `approval`, for a week if need be, holding nothing. The reply is a message too, which the next `decree daemon --once` delivers. `decree status "$id"` shows the record: transitions, scripts with durations, the wait and the reply.
 
-**8. Queue more work.** Any script (or you) can queue a message with `decree emit`; the body comes from stdin, or a whole message (`decree emit < .decree/runs/<id>/message.md` runs one again).
+**5. Check, draw and keep it.**
 
 ```bash
-echo "# Greet again" | decree emit --machine hello
-decree daemon --once
+decree check
+decree graph
+decree export hello
 ```
 
+`decree check` validates every machine and queued message. `decree graph` draws each machine as a Mermaid diagram, `.decree/machines/<name>/graph.md`. `decree export hello` keeps the machine and its scripts as one file, `.decree/plugins/hello.md`, to commit; `decree install` installs it again in a fresh clone.
+
 **While you build, use `decree daemon --once`**: it runs what is queued, shows the output and ends. Once development is mostly complete, `decree daemon` runs the system and its automations: it stays, fires scheduled cron files and continues runs as replies arrive. Stop it before you go back to `--once`, which is refused while a daemon runs the same machines ([`--once` or not](docs/reference/cli.md#--once-or-not)).
+
+**Next:** [`examples/backup/`](examples/backup/README.md) (a nightly backup that reads itself back before it deletes an old one) and [`examples/deploy/`](examples/deploy/README.md) (a deploy a person approves, and that rolls back) are whole machines with no AI in them. decree also comes with [official plugins](#official-plugins), such as one that implements a change with an AI agent and tests it.
 
 ## Messages
 
@@ -239,7 +194,7 @@ Every state does one thing: it invokes a function, and the function's result is 
 
 Other keys: `onentry` and `onexit` (scripts run on entering or leaving a state, or the whole run at the root), `data` (typed values set from a message's `params`), `emits` (machines a state's scripts may `decree emit` to), compound states (`initial` plus `states`, with transitions that bubble up) and `final`.
 
-[The reference](docs/reference/README.md) is the full contract, [the decision log](docs/decisions.md) says why, and [`examples/`](examples/) holds worked projects with real files: start at [`examples/project/`](examples/project/README.md) for what a project's files look like. The official plugins in [`plugins/`](plugins/) are machines that do real work; [`decree_newsletter`](plugins/decree_newsletter.md) is the simplest: three scripts in a straight line, run by cron.
+[The reference](docs/reference/README.md) is the full contract, [the decision log](docs/decisions.md) says why, and [`examples/`](examples/) holds worked projects with real files: start at [`examples/backup/`](examples/backup/README.md) and [`examples/deploy/`](examples/deploy/README.md) for small machines with no AI, and [`examples/project/`](examples/project/README.md) for what a project's files look like. The official plugins in [`plugins/`](plugins/) are machines that do real work; [`decree_newsletter`](plugins/decree_newsletter.md) is the simplest: three scripts in a straight line, run by cron.
 
 ### Graphs
 
@@ -269,11 +224,49 @@ Model servers and other long-running processes are not scripts and decree does n
 
 An agent a script starts runs with your own configuration, because decree adds nothing between them. The official plugins call plain `claude -p` (with `--permission-mode`, default `auto`, set by `CLAUDE_PERMISSION_MODE`, and `--model` when `CLAUDE_MODEL` is set), so your Claude Code settings, hook scripts and skills apply to every agent step. A token filter such as [rtk](https://github.com/rtk-ai/rtk), which shortens the output of the agent's own shell commands through a Claude Code hook, therefore needs no setup in decree: install its hook once and every run uses it. It does not filter files the agent reads, such as the `gate.log` that `decree_develop`'s `fix` step reads, and decree's own logs stay complete.
 
+## Official plugins
+
+A plugin is one machine and its scripts, kept in one file, `.decree/plugins/<name>.md` ([Plugins](docs/reference/plugins.md)). decree is built with its official plugins, so adding one needs no network:
+
+```bash
+decree list
+decree install decree_develop_rust
+```
+
+`decree install decree_develop_rust` copies it and what it extends and needs (`decree_develop`, `decree_infra`, `decree_ai`, `decree_order`) into `.decree/plugins/` and installs each into its folder, `.decree/machines/<name>/`. Commit `.decree/plugins/`, `.decree/system.md` and each machine's `graph.md`: `.decree/.gitignore` ignores the rest of what is installed. decree installs a plugin only when asked: in a fresh clone, after a pull that changes a plugin, or after upgrading decree, run `decree install` (`decree check` and `decree daemon --once` say when one is due), or start a deployed system with `decree install && decree daemon` to do it at each start.
+
+An official plugin's name starts with `decree_`, and only an official plugin's does. It is never edited in a project: `decree install` makes its file and its installed copy this decree's, and `decree check` fails (P3) while either is not. To change what one does, write a plugin of your own that extends it, holding only what you add or replace:
+
+```yaml
+---
+name: app_develop
+extends: decree_develop_rust
+scripts:
+  conventions.md: |
+    # This project's conventions (implement, fix and verify follow them)
+---
+# app_develop
+
+This project's develop.
+```
+
+`decree install .decree/plugins/app_develop.md` installs it as `machines/app_develop/`: its base's machine and scripts with your files on top, its base installed beside it. Send messages to `app_develop`. To change your plugin, edit its file and `decree install`, or edit its installed copy and keep the edit with `decree export app_develop`, which writes only what differs from the base; a run's `commit` exports for you, so what a run changes is in its one commit. An install never stops over a change: an installed copy edited in place, and a plugin file it replaces, go to `.decree/archive/` first. A plugin published at a URL says so with `source`, and `decree install --update` fetches it, shows the diff and asks before taking it.
+
+`decree_develop` implements a message with an AI agent, runs your checks and has the agent check the acceptance criteria; its own gate runs nothing, so a project uses a variant or its own plugin that extends it. `decree_develop_rust`, `decree_develop_node` and `decree_develop_react` extend it with a gate that already runs that ecosystem's checks (cargo fmt, clippy and test; the lockfile's package manager running `lint`, `typecheck`, `test`, and for React `build`) and conventions its prompts follow. Its scripts ask through the `decree_ai` plugin's `ai.sh`, which `decree install` brings along (the `ai` function, with a function per backend: it uses the run's `ai_cli` data, else `AI_CLI` in `.decree/.env`, else the first of `claude`, `opencode` and `copilot` on `PATH`; it waits out Claude's usage limit and logs every call in `.decree/ai-use.md`, as [The AI helper](docs/reference/scripts.md#the-ai-helper) says). It works in a git repository: a run starts only from a clean work tree, and a run that ends in `done` is one commit, titled with the message's first heading ([D63](docs/decisions.md#d63-one-commit-per-run-from-a-clean-tree)). Commit or stash your own changes before queuing work. A run that ends in `failed` keeps its changes in the work tree, and its file in `.decree/attention/` holds the queue, so no other run starts on them: `decree retry <id>` continues the run on its own work and removes the hold, or stash the changes and delete the file to set them aside. That folder has a file for every run that needs a person (failed, interrupted, or waiting for a reply), with the command that continues it; `decree daemon --once` and `decree status` point to it ([Attention](docs/reference/cli.md#attention), [D67](docs/decisions.md#d67-the-attention-folder-says-what-needs-a-person)). For divergent work, or to keep editing while runs go on, run decree in a git worktree you make: `git worktree add ../app-exp -b exp`, then `decree daemon --once` there. Each checkout has its own runs and inbox, and its branch its own `order.git.txt` records, so the two never meet until you merge. A worktree holds committed files only: copy `.decree/.env` (and any app `.env`) in, and run your infra plugin's `run.sh apply` (`.decree/machines/app_infra/scripts/run.sh apply`) there first.
+
+`decree_infra` changes the environment the project needs, the first time and every time after, through a plugin of your own that extends it (`app_infra`): the AI declares each resource in its `scripts/requirements` (`command python3`, `pip hypothesis 6.112.0`), and a script installs what is missing and checks every line, as Ansible applies a play. Nothing runs `sudo`; a step only you can do prints the command and fails until you run it. A develop plugin checks every `requirements` beside a machine's scripts before it starts, through its `decree_infra` need (`needs: [{decree_infra: app_infra}]` sends it to yours) ([Declared environment](docs/reference/scripts.md#declared-environment)).
+
+`decree_qa` (`decree install decree_qa`) tries to break the project and hands what breaks to a develop plugin. The AI lists the attack surface, writes chaos tests in `tests/chaos/` against the invariants in its `scripts/invariants.md`, using the wrenches in `scripts/wrenches.md` (bad input, repetition, interruption, full disks, corrupt state, …), and runs them. Triage marks each real bug's tests expected to fail and writes one report per root cause, stating the broken invariant and the expected behaviour and proposing no fix, and each report becomes a message for the plugin that meets its `decree_develop` need. QA never fixes code: a script fails the step if the AI changed anything outside the chaos tests. A plugin of your own that extends `decree_qa` sets `QA_RUN` in its `scripts/qa.sh` to the command that runs the chaos suite, holds your invariants, and maps the need to your develop plugin (`needs: [{decree_develop: app_develop}]`); add the suite to the gate once qa finds bugs, so a fixed bug whose test is still marked fails the gate ([D62](docs/decisions.md#d62-qa-finds-bugs-and-never-fixes-them)).
+
+The other official plugins are `decree_router` (the default router a `model` state asks), `decree_newsletter`, `decree_comfy` (renders on ComfyUI), `decree_develop_by_size` with its routers `decree_gliner_router` and `decree_llm_router`, `decree_lease` (one holder at a time for a GPU or another shared resource, batched by mode; a plugin of your own that extends it names the resources), `decree_registry` (where each service is, and which lease to get before using it); each plugin's file says what it needs and how to use it.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `decree init [--ai AI] [--permissions]` | Create `.decree/`, add the default plugins (`decree_ai`, `decree_order`, `decree_prune`, `decree_skill`) and write the decree skill; list the other official plugins |
+| `decree init [--ai AI] [--permissions]` | Create `.decree/`, add the default plugins (`decree_ai`, `decree_order`, `decree_prune`, `decree_skill`) and write the decree skill for the AI CLI `--ai` names or it finds, if any; list the other official plugins |
+| `decree new NAME` | Write a machine and a script that work as they are, in `.decree/machines/NAME/`, to edit |
+| `decree run MACHINE [TEXT]` | Queue a message and see its run through in this terminal, asking you what it waits for |
 | `decree install [NAME...\|FILE\|-]` | Install every plugin in `.decree/plugins/` (after a clone, a pull or an upgrade: official plugins become this decree's copy), the named ones (seeding an official one), or a plugin file or `-` for stdin (`curl -fsSL URL \| decree install -`) |
 | `decree install --update [NAME...]` | Fetch each plugin with a `source` from its URL, show the diff and ask before taking it (on a terminal) |
 | `decree list` | The plugins in `.decree/plugins/` (official or own, `extends`, `differs`, install state), the machines no plugin installed, and the official plugins not yet installed |
@@ -297,7 +290,7 @@ An agent a script starts runs with your own configuration, because decree adds n
 | `decree` | Print a synopsis of the quick start; it runs nothing (`decree daemon --once` runs the queue) |
 | `decree --version` | Print the version |
 
-`--format json` on `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `dismiss`, `pause`, `resume`, `graph`, `upgrade`, `install`, `list` and `export` prints one JSON document, described by `schema/v1/cli/<command>.schema.json`, for CI and agents; exit codes do not change. `decree check --format sarif` prints a SARIF 2.1.0 log for GitHub code scanning, GitLab or Azure DevOps ([Machine-readable output](docs/reference/cli.md#machine-readable-output) has a GitHub Actions job).
+`--format json` on `check`, `status`, `emit`, `reply`, `retry`, `cancel`, `dismiss`, `pause`, `resume`, `graph`, `new`, `upgrade`, `install`, `list` and `export` prints one JSON document, described by `schema/v1/cli/<command>.schema.json`, for CI and agents; exit codes do not change. `decree check --format sarif` prints a SARIF 2.1.0 log for GitHub code scanning, GitLab or Azure DevOps ([Machine-readable output](docs/reference/cli.md#machine-readable-output) has a GitHub Actions job).
 
 decree never continues a run that was stopped by a signal or a crash: the run is `interrupted` until you run `decree retry <id>`, because a kill may be deliberate; a running daemon then continues it, or the next `decree daemon --once` does. `decree daemon --once` prints the exact command that continues it.
 

@@ -8,6 +8,10 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ### Added
 
+- `decree new <name>` writes a machine and a script that run as they are, to edit ([New](docs/reference/cli.md#new), [D116](docs/decisions.md#d116-decree-new-and-decree-run-a-first-machine-in-two-commands)).
+- `decree run <machine> [<text>]` queues one message and sees its run through in the terminal, asking for each reply the run waits for ([Run](docs/reference/cli.md#run)). Other queued work is left alone, and beside a running daemon it follows the run the daemon works on.
+- Releases have a binary for macOS and for ARM, beside Linux x86-64, and `install.sh` picks the right one ([D117](docs/decisions.md#d117-a-release-has-a-binary-for-macos-and-arm-tried-on-each)). Each is tried on a machine of its own kind before any is published.
+- Two examples with no AI in them: [`examples/backup/`](examples/backup/README.md), a nightly backup that reads itself back, and [`examples/deploy/`](examples/deploy/README.md), a deploy a person approves and that rolls back.
 - `backoff: { initial: 30s, factor: 2, max: 10m }` in a script invoke waits between its `attempts` ([Two kinds of retry](docs/reference/machines.md#two-kinds-of-retry), [D114](docs/decisions.md#d114-backoff-waits-between-attempts-holding-nothing)). Meanwhile the run is `waiting`, holds no slot of its machine, can be cancelled, and survives a restart of the daemon. `decree check` (V16) refuses one without `attempts` of 2 or more.
 - `decree dismiss <id>… | --failed [--machine <m>,…] [-m <note>]` marks failed runs as dealt with ([Dismiss](docs/reference/cli.md#dismiss), [D115](docs/decisions.md#d115-decree-dismiss-marks-a-failure-as-dealt-with)): their attention files and holds go, `decree status` counts them apart, and their history stays. `decree retry` still continues one.
 - `decree status <id>` answers for a message still in `inbox/`: `queued`, its position among its machine's messages, and whether it is held ([D111](docs/decisions.md#d111-a-queued-message-answers-by-its-id)). An unknown id gives the same error as before.
@@ -19,12 +23,16 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ### Changed
 
+- `decree init` with no AI CLI on `PATH` picks none: it says none is needed, and writes no skill. It took OpenCode as the default and pointed to its website.
+- The README's quick start is `decree init`, `decree new`, `decree run`, then an approval and the queue. The official plugins, which were its second step, have a section of their own further down.
 - The README, the help, the decree skill and the `decree_develop` plugins say which to run when: `decree daemon --once` while building, `decree daemon` once development is mostly complete, to run the system and its automations ([`--once` or not](docs/reference/cli.md#--once-or-not)). They named both with no preference, so agents suggested the daemon during development.
 - **Breaking:** `decree daemon` refuses to start while a running daemon runs any of the same machines, and exits 75 with ``error: another daemon owns this project: pid <pid>; …`` ([Several processes](docs/reference/cli.md#several-processes), [D110](docs/decisions.md#d110-locks-are-held-by-flock-and-one-daemon-runs-each-machine)). This includes `decree daemon --once`, so one in a crontab beside a running daemon now exits 75; remove it, as the daemon does its work. Daemons whose `--machine` lists do not overlap run side by side as before.
 - `decree_lease`, for a resource with `holders` above 1: once a lease in another mode waits, leases that ask after it no longer join the holders. The other mode waited up to `max_wait` while new ones kept joining. Where leases in two modes keep arriving, this means more swaps.
 
 ### Fixed
 
+- `decree_order`, `decree_prune`, `decree_ai`, `decree_develop_node` and `decree_develop_react` run on macOS as it comes: they needed `sha256sum`, GNU `date` and a newer bash than its 3.2. `decree_comfy`, `decree_infra`, `decree_lease` and `decree_registry` need bash 4 or 5, and now say so.
+- `decree retry`, `decree cancel`, `decree dismiss` and a reply sent the moment a run ends or starts to wait are no longer refused with "is active": the run's last event is in its log just before its process lets go of the run lock, so they give it up to a second.
 - One run whose `events.jsonl` cannot be read no longer stops the daemon and every other run ([Attention](docs/reference/cli.md#attention), [D109](docs/decisions.md#d109-a-run-log-that-cannot-be-read-stops-one-run)). A last line cut short by a crash is dropped and the run is `interrupted`; any other damage makes that run `unreadable`, with an attention file naming the line. decree also `fsync`s each event that records what a run did next, so a power loss leaves less damage.
 - A run whose lock was left by a crash is no longer `active` for ever when another program has the old pid, as after a reboot or in a container. The lock is a `flock`, which ends with its process ([Run lock](docs/reference/messages.md#run-lock)).
 - A message a crash caught between its claim and its first event is no longer lost: its run is `interrupted`, in `decree status`, and `decree retry` runs it.

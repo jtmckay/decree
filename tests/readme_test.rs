@@ -33,6 +33,8 @@ const OLD_TERMS: &[&str] = &[
 /// `--version`.
 const COMMANDS: &[&str] = &[
     "decree init",
+    "decree new",
+    "decree run",
     "decree daemon --once",
     "decree daemon",
     "decree check",
