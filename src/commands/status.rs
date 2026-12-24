@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use crate::attention;
 use crate::cli::Format;
 use crate::commands::check::{md_files, Project};
+use crate::commands::dismiss;
 use crate::commands::print_json;
 use crate::commands::process::context;
 use crate::cron;
@@ -32,7 +33,8 @@ use crate::error::DecreeError;
 use crate::events::{current_state, strings, text, waiting_attempt, Event};
 use crate::interpreter::recover::RunStatus;
 use crate::interpreter::Context;
-use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR, MESSAGE_FILE, RUNS_DIR};
+use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR, RUNS_DIR};
+use crate::layout::{DISMISSED_FILE, MESSAGE_FILE};
 use crate::machine::FAILED;
 use crate::message::{is_queued, run_ids, Message};
 use crate::runtime::Running;
@@ -197,6 +199,9 @@ fn no_run(id: &str) -> DecreeError {
 /// The group `decree status` counts the runs `decree cancel` ended in.
 const CANCELLED: &str = "cancelled";
 
+/// The group `decree status` counts the failed runs `decree dismiss` marked in.
+const DISMISSED: &str = "dismissed";
+
 /// One run, as the overview lists it.
 struct Row {
     id: String,
@@ -290,6 +295,8 @@ fn overview(
             // look at it.
             let group = if crate::events::cancelled(&last) {
                 CANCELLED.to_string()
+            } else if state == FAILED && ctx.runs_dir().join(id).join(DISMISSED_FILE).exists() {
+                DISMISSED.to_string()
             } else {
                 state.clone()
             };
@@ -727,13 +734,16 @@ fn run_json(ctx: &Context, id: &str) -> Result<(), DecreeError> {
         return Err(no_run(id));
     }
     let (status, events) = ctx.status_of(id)?;
-    let out = json!({
+    let mut out = json!({
         "id": id,
         "machine": field(events.first(), "machine"),
         "status": status.as_str(),
         "state": current_state(&events),
         "events": events,
     });
+    if let Some(dismissed) = dismiss::read(&run_dir) {
+        out["dismissed"] = dismissed;
+    }
     print_json(&out)
 }
 
@@ -755,6 +765,13 @@ fn show_run(ctx: &Context, id: &str) -> Result<(), DecreeError> {
         if let Some(last) = events.last() {
             println!("  {}", wait_line(last));
         }
+    }
+    if let Some(dismissed) = dismiss::read(&run_dir) {
+        let note = dismissed["note"]
+            .as_str()
+            .map_or(String::new(), |n| format!(": {n}"));
+        let at = dismissed["at"].as_str().unwrap_or("-");
+        println!("  dismissed at {at}{note}");
     }
     if status == RunStatus::Interrupted || (status == RunStatus::Finished && state == FAILED) {
         println!("  {}", retry_line(id));

@@ -247,7 +247,7 @@
                   "$ref": "#/$defs/row"
                 }
               },
-              "description": "Finished runs by the final state they ended in, such as `done` and `failed`; the runs `decree cancel` ended, in `failed`, are under `cancelled`."
+              "description": "Finished runs by the final state they ended in, such as `done` and `failed`; the runs `decree cancel` ended, in `failed`, are under `cancelled`, and those `decree dismiss` marked as dealt with, also in `failed`, under `dismissed`."
             }
           }
         },
@@ -474,6 +474,16 @@
             "$ref": "../events.schema.json"
           },
           "description": "Every line of the run's events.jsonl, parsed, in order."
+        },
+        "dismissed": {
+          "type": "object",
+          "required": ["at"],
+          "additionalProperties": false,
+          "properties": {
+            "at": { "type": "string", "description": "When, RFC 3339 UTC." },
+            "note": { "type": "string", "description": "The note given with `-m`." }
+          },
+          "description": "For a failed run `decree dismiss` marked as dealt with. `decree retry` clears it."
         }
       }
     },

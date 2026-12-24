@@ -26,7 +26,7 @@ use crate::events::{current_state, first_text, is_type, strings, text, waiting_c
 use crate::interpreter::recover::RunStatus;
 use crate::interpreter::{io_err, Context, InterpreterError};
 use crate::layout::{
-    ATTENTION_DIR, DECREE_DIR, HOLD_FILE, LEFTOVERS_FILE, MESSAGE_FILE, STOP_FILE,
+    ATTENTION_DIR, DECREE_DIR, DISMISSED_FILE, HOLD_FILE, LEFTOVERS_FILE, MESSAGE_FILE, STOP_FILE,
 };
 use crate::machine::{Invoke, FAILED};
 use crate::message::{lock_state, run_ids, write_replace, LockState, Message};
@@ -594,6 +594,8 @@ fn record_one(ctx: &Context, id: &str) -> Result<(), InterpreterError> {
         // A child run's failure is its parent's event, unless it holds the queue.
         // A run `decree cancel` ended needs no one.
         RunStatus::Finished if events.last().is_some_and(crate::events::cancelled) => None,
+        // Nor does one `decree dismiss` marked.
+        RunStatus::Finished if run_dir.join(DISMISSED_FILE).exists() => None,
         RunStatus::Finished if current_state(&events) == Some(FAILED) && (!has_parent || held) => {
             Some(Need::Failed)
         }

@@ -149,6 +149,35 @@ pub enum Command {
         format: Format,
     },
 
+    /// Mark failed runs, and the failed child runs below them, as dealt with: their attention files and holds go, their history stays
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["ids", "failed"])))]
+    Dismiss {
+        /// Run ids
+        #[arg(value_name = "ID")]
+        ids: Vec<String>,
+
+        /// Every run that finished in `failed`
+        #[arg(long)]
+        failed: bool,
+
+        /// With --failed: only these machines' runs: repeatable, comma-separated
+        #[arg(
+            long = "machine",
+            value_name = "MACHINE",
+            value_delimiter = ',',
+            conflicts_with = "ids"
+        )]
+        machines: Vec<String>,
+
+        /// Note, kept in each run's dismissed.json
+        #[arg(short = 'm', value_name = "NOTE")]
+        note: Option<String>,
+
+        /// Output format
+        #[arg(long, value_enum, default_value_t)]
+        format: Format,
+    },
+
     /// Pause the queue: runs going now finish their step, and nothing more runs until `decree resume`
     Pause {
         /// Note, written into .decree/attention/pause.md

@@ -50,6 +50,10 @@ pub const KEYS_DIR: &str = "keys";
 /// attention file hold the queue (docs/reference/scripts.md, Run directory).
 pub const HOLD_FILE: &str = "hold";
 
+/// `runs/<id>/dismissed.json`: `decree dismiss` wrote it, `{ "at", "note"? }`, for a run that
+/// finished in `failed` and was dealt with; `decree retry` deletes it.
+pub const DISMISSED_FILE: &str = "dismissed.json";
+
 /// `runs/<id>/leftovers`: written by a script (the built-in `clean_tree`), it names the
 /// runs that may have left the changes this run found; the run's attention file quotes it
 /// (docs/reference/scripts.md, Run directory).

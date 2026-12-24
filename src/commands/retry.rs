@@ -28,7 +28,7 @@ use crate::events::{
 };
 use crate::interpreter::recover::{mirror_state, RunStatus};
 use crate::interpreter::Context;
-use crate::layout::{DECREE_DIR, MESSAGE_FILE};
+use crate::layout::{DECREE_DIR, DISMISSED_FILE, MESSAGE_FILE};
 use crate::machine::Invoke;
 use crate::message::{is_valid_id, Message, RunLock};
 
@@ -185,6 +185,14 @@ fn append_retry(
 ) -> Result<(), DecreeError> {
     let machine_name = first_text(events, "machine").unwrap_or_default();
     let trigger = first_text(events, "trigger").unwrap_or_default();
+    // It is no longer a failure someone dealt with; if it fails again, that is news.
+    let dismissed = run_dir.join(DISMISSED_FILE);
+    match std::fs::remove_file(&dismissed) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(crate::interpreter::io_err(&dismissed)(e).into())
+        }
+        _ => {}
+    }
     let mut log = EventLog::open(run_dir, id, machine_name, trigger)?;
     log.append(
         "transition",

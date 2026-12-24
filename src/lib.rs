@@ -148,6 +148,19 @@ fn dispatch(command: Option<Command>) -> Result<(), DecreeError> {
                 commands::cancel::run(&root, &id, note.as_deref(), format),
             )
         }
+        Command::Dismiss {
+            ids,
+            failed: _,
+            machines,
+            note,
+            format,
+        } => {
+            let root = root()?;
+            waking(
+                &root,
+                commands::dismiss::run(&root, &ids, &machines, note.as_deref(), format),
+            )
+        }
         Command::Pause { note, format } => {
             let root = root()?;
             waking(

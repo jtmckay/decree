@@ -79,6 +79,9 @@ Commands:
   decree cancel ID [-m NOTE]  End a waiting, pending or interrupted run, and
                               the child runs below it, in failed; no script
                               runs
+  decree dismiss ID... | --failed [--machine M]
+                              Mark failed runs as dealt with: they need no one
+                              and hold nothing; their history stays
   decree pause [-m NOTE]      Let the runs going now finish their step, then
                               run nothing more until decree resume (writes
                               .decree/attention/pause.md); Ctrl-C interrupts

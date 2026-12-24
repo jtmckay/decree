@@ -1,6 +1,7 @@
 pub mod cancel;
 pub mod check;
 pub mod daemon;
+pub mod dismiss;
 pub mod emit;
 pub mod graph;
 pub mod init;

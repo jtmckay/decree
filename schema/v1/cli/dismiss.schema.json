@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/jtmckay/decree/main/schema/v1/cli/dismiss.schema.json",
+  "title": "decree dismiss --format json",
+  "description": "What `decree dismiss --format json` prints on stdout: the failed runs it marked as dealt with, those named (or chosen with `--failed`) and each failed child run below them. A run dismissed before is not listed again. On failure nothing is printed on stdout; the error goes to stderr and the exit code is 1. Reference: docs/reference/cli.md, Machine-readable output.",
+  "type": "object",
+  "required": [
+    "dismissed"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "dismissed": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Run ids, in id order; empty when there was nothing to dismiss."
+    }
+  },
+  "examples": [
+    {
+      "dismissed": [
+        "20260101T000000.000000Z-000000"
+      ]
+    }
+  ]
+}
