@@ -1353,8 +1353,7 @@ fn a_watcher_hears_a_reloaded_queue_and_machines_added_and_removed() {
     );
     let gate = p.decree().join("machines/gate/machine.yml");
     common::write_file(&gate, GATE.replace("QUEUE", "5"));
-    // Edited, not yet reloaded: nothing looks until the daemon is woken.
-    assert!(watcher.credits(Duration::from_millis(300)).is_none());
+    // Read by the pass the wake starts, or by the daemon's first if it is still starting.
     waker.ok("wake", json!({}));
     let params = watcher.credits(WOKEN).unwrap();
     assert_eq!(params, json!({ "machines": { "gate": 5 } }));
