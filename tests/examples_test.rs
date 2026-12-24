@@ -486,3 +486,125 @@ fn project_readme_commands_run() {
 fn route_by_complexity_readme_commands_run() {
     assert_readme_reads_only("route-by-complexity");
 }
+
+/// `decree <args>` in `project`, which must succeed; its stdout.
+fn decree_in(project: &Path, args: &[&str]) -> String {
+    let out = common::decree_at(project).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "decree {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The id and final state (empty while it waits) of each run of `machine`, oldest first.
+fn runs_of(project: &Path, machine: &str) -> Vec<(String, String)> {
+    let mut runs: Vec<(String, String)> = fs::read_dir(project.join(".decree/runs"))
+        .unwrap()
+        .filter_map(|e| {
+            let dir = e.unwrap().path();
+            let text = fs::read_to_string(dir.join("message.md")).unwrap();
+            let key = |k: &str| {
+                text.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            (key("machine: ") == machine).then(|| {
+                let id = dir.file_name().unwrap().to_string_lossy().into_owned();
+                (id, key("state: "))
+            })
+        })
+        .collect();
+    runs.sort();
+    runs
+}
+
+/// The backup is whole, old ones go only past `keep`, and one that cannot be made deletes
+/// nothing.
+#[test]
+fn backup_readme_commands_run() {
+    let dir = run_readme("backup", ":");
+    let project = dir.path().join("my-backup");
+    let archives = || {
+        let mut names: Vec<String> = fs::read_dir(project.join("backups"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let first = archives();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let restored = dir.path().join("restored");
+    fs::create_dir(&restored).unwrap();
+    assert!(Command::new("tar")
+        .arg("-xzf")
+        .arg(project.join("backups").join(&first[0]))
+        .arg("-C")
+        .arg(&restored)
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(
+        fs::read_to_string(restored.join("note.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    for old in [
+        "20200101T020000.000000Z-00000a.tar.gz",
+        "20200102T020000.000000Z-00000b.tar.gz",
+        "mine.txt",
+    ] {
+        fs::write(project.join("backups").join(old), "").unwrap();
+    }
+    decree_in(&project, &["run", "backup", "--param", "keep=3"]);
+    let kept = archives();
+    assert_eq!(kept.len(), 4, "{kept:?}");
+    assert!(!kept.contains(&"20200101T020000.000000Z-00000a.tar.gz".to_string()));
+    assert!(kept.contains(&"mine.txt".to_string()));
+
+    // An empty folder makes an archive that holds nothing: no old one goes for it.
+    fs::remove_file(project.join("documents/note.txt")).unwrap();
+    let out = common::decree_at(&project)
+        .args(["run", "backup", "--param", "keep=1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    for name in kept {
+        assert!(archives().contains(&name), "{name} was deleted");
+    }
+}
+
+/// A deploy waits for a person, ships what they approved, and one that fails its smoke test
+/// puts back what was live.
+#[test]
+fn deploy_readme_commands_run() {
+    let dir = run_readme("deploy", ":");
+    let project = dir.path().join("my-site");
+    // With no terminal to ask in, the first release waits. The second, broken, went back to
+    // nothing, since nothing was live.
+    let runs = runs_of(&project, "deploy");
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        [runs[0].1.as_str(), runs[1].1.as_str()],
+        ["approval", "rolled_back"]
+    );
+    let current = project.join("live/current");
+    assert!(fs::symlink_metadata(&current).is_err());
+
+    // What ships is what was built, not what site/ holds by now.
+    decree_in(&project, &["reply", &runs[0].0, "approve"]);
+    decree_in(&project, &["daemon", "--once"]);
+    assert_eq!(runs_of(&project, "deploy")[0].1, "done");
+    let live = || fs::read_to_string(current.join("index.html")).unwrap();
+    assert_eq!(live(), "<h1>Hello</h1>\n");
+
+    decree_in(&project, &["run", "deploy", "Still an empty page"]);
+    let third = runs_of(&project, "deploy")[2].0.clone();
+    decree_in(&project, &["reply", &third, "approve"]);
+    decree_in(&project, &["daemon", "--once"]);
+    assert_eq!(runs_of(&project, "deploy")[2].1, "rolled_back");
+    assert_eq!(live(), "<h1>Hello</h1>\n");
+}
