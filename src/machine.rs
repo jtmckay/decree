@@ -1133,6 +1133,11 @@ impl LoadedMachine {
         Some(cur)
     }
 
+    /// The state a run starts in: the root entered, down its `initial`s.
+    pub fn start(&self) -> Option<usize> {
+        self.enter(0)
+    }
+
     /// The options of `model` or `reply` state `i` (docs/reference/machines.md, Choices): its own transitions except
     /// `unsure` and `error`, in name order.
     pub fn options(&self, i: usize) -> impl Iterator<Item = &Edge> {

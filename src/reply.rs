@@ -104,7 +104,10 @@ fn find_wait(
             lock_state(&run_dir).map_err(io_err(&run_dir.join(LOCK_FILE)))?,
             LockState::Live(_)
         );
-    let events = ctx.events(run_id)?;
+    let events = match ctx.events(run_id) {
+        Ok(events) => events,
+        Err(e) => return Ok(Err(format!("run {run_id} cannot be read: {e}"))),
+    };
     let machine = first_text(&events, "machine").unwrap_or_default();
     let Some(m) = ctx.machines.get(machine) else {
         return Ok(Err(format!(
@@ -295,7 +298,10 @@ pub fn overdue(
         if !owns(&id) {
             continue;
         }
-        let events = ctx.events(&id)?;
+        // One that cannot be read is reported once a pass, by `Pipeline::pending`.
+        let Ok(events) = ctx.events(&id) else {
+            continue;
+        };
         let Some(last) = events.last().filter(|&e| past_deadline(Some(e), now)) else {
             continue;
         };
@@ -323,7 +329,9 @@ pub fn next_timer(
         if !owns(&id) {
             continue;
         }
-        let events = ctx.events(&id)?;
+        let Ok(events) = ctx.events(&id) else {
+            continue;
+        };
         let Some(last) = events.last() else { continue };
         let timer = is_type(last, "waiting")
             && text(last, "wait_id").is_some()

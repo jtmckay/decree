@@ -17,7 +17,7 @@ use crate::filter::{MachineFilter, Select};
 use crate::layout;
 use crate::machine::LoadedMachine;
 use crate::runtime;
-use crate::socket;
+use crate::socket::{self, Listening};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -47,14 +47,15 @@ pub fn run(
         select,
     )?;
     pipeline.plugin_notes = plugin_notes;
-    // The socket and its owner's lock live as long as `_listening`: dropping it at the end
+    // Held until this daemon ends; refused if another runs any of its machines.
+    let _registered = crate::daemons::register(project_root, pipeline.filter())?;
+    // The socket and its owner's lock live as long as `listening`: dropping it at the end
     // removes the socket, then frees the lock.
-    let listening = socket::listen(project_root, pipeline.project(), pipeline.waker());
+    let mut listening = socket::listen(project_root, pipeline.project(), pipeline.waker());
     println!("decree daemon: polling every {}s", interval.as_secs());
     println!("decree daemon: {}", listening.line);
-    let _listening = listening;
     reporting(&mut pipeline, &observer_ctx, quiet, |pipeline| {
-        poll(project_root, pipeline, &shutdown, interval)
+        poll(project_root, pipeline, &mut listening, &shutdown, interval)
     })
 }
 
@@ -62,6 +63,7 @@ pub fn run(
 fn poll(
     project_root: &Path,
     pipeline: &mut Pipeline,
+    listening: &mut Listening,
     shutdown: &AtomicBool,
     interval: Duration,
 ) -> Result<(), DecreeError> {
@@ -79,6 +81,14 @@ fn poll(
         |cf| matches!(cf.when, cron::When::DaemonStart),
     );
     loop {
+        // The daemon that served the socket may have ended: the next one to look serves it.
+        if listening.elsewhere {
+            let again = socket::listen(project_root, pipeline.project(), pipeline.waker());
+            if !again.elsewhere {
+                line(format!("decree daemon: {}", again.line));
+                *listening = again;
+            }
+        }
         if result.is_ok() {
             result = pass(project_root, pipeline, &mut cron_tracker);
         }

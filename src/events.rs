@@ -53,7 +53,9 @@ pub struct EventLog {
 impl EventLog {
     /// Open or create the log in `run_dir`. `seq` continues after the lines already in it,
     /// and the trace after their ids. A run with no events yet takes its trace id from its
-    /// `message.md`'s `traceparent` if valid, else a new random one.
+    /// `message.md`'s `traceparent` if valid, else a new random one. A last line a crash or a
+    /// power loss left unfinished is ended or cut first (`end_torn_line`), so the next event
+    /// is a line of its own. The caller holds the run's lock.
     pub fn open(run_dir: &Path, run_id: &str, machine: &str, trigger: &str) -> io::Result<Self> {
         let mut file = OpenOptions::new()
             .read(true)
@@ -62,6 +64,11 @@ impl EventLog {
             .open(run_dir.join(EVENTS_FILE))?;
         let mut existing = Vec::new();
         file.read_to_end(&mut existing)?;
+        end_torn_line(&mut file, &mut existing)?;
+        if existing.is_empty() {
+            // The file is new: its name must outlive a power loss too.
+            sync(&File::open(run_dir)?)?;
+        }
         let lines: Vec<&[u8]> = existing
             .split(|&b| b == b'\n')
             .filter(|line| !line.trim_ascii().is_empty())
@@ -101,8 +108,9 @@ impl EventLog {
     /// event without a `span_id` gets a new one; the claim `transition` (`from: null`)
     /// gets the run span's `span_id` and its `parent_span_id`, and a `retry` transition
     /// a new run span's `span_id`. Both also get `decree_version`, the version of the
-    /// decree that started or retried the run. A span the event ends is then appended to
-    /// `traces.jsonl`.
+    /// decree that started or retried the run. An event that changes the run's state or
+    /// status is on disk when this returns (`durable`). A span the event ends is then
+    /// appended to `traces.jsonl`.
     pub fn append(&mut self, kind: &str, fields: Value) -> io::Result<u64> {
         let Value::Object(mut fields) = fields else {
             return Err(io::Error::new(
@@ -146,6 +154,9 @@ impl EventLog {
         let mut line = serde_json::to_vec(&event).map_err(io::Error::other)?;
         line.push(b'\n');
         self.file.write_all(&line)?;
+        if durable(kind) {
+            sync(&self.file)?;
+        }
         self.next_seq += 1;
         // The daemon's event stream sends the line to its subscribers (`stream`).
         crate::stream::appended(&self.run_dir);
@@ -155,6 +166,51 @@ impl EventLog {
         self.trace.observe(&event);
         Ok(seq)
     }
+}
+
+/// Whether an event of type `kind` changes the run's state or status, so it is `fsync`ed: a
+/// power loss after it never takes the run back. `script` and `decision` events are not:
+/// the `transition` after them puts them on disk too.
+fn durable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "transition" | "waiting" | "received" | "interrupted" | "run_finished"
+    )
+}
+
+/// `fsync` `file`. Under test, counted on this thread (`SYNCS`).
+fn sync(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.with(|n| n.set(n.get() + 1));
+    file.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// End the last line of `file`, whose bytes are `existing`, when a writer that died left it
+/// without its `\n`: a whole event gets the `\n`; anything else (half an event, the NULs a
+/// power loss leaves) was never an event to a reader (`parse_line`), and is cut. Appending
+/// to it instead would make one whole line of the two, which nothing can read.
+fn end_torn_line(file: &mut File, existing: &mut Vec<u8>) -> io::Result<()> {
+    let start = existing
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |newline| newline + 1);
+    let torn = existing[start..].trim_ascii();
+    if torn.is_empty() {
+        return Ok(());
+    }
+    if parse_event(torn).is_ok() {
+        file.write_all(b"\n")?;
+        existing.push(b'\n');
+    } else {
+        file.set_len(start as u64)?;
+        existing.truncate(start);
+    }
+    Ok(())
 }
 
 /// What the spans of one run need from its events so far (docs/reference/observability.md,
@@ -356,9 +412,13 @@ pub fn read_events(run_dir: &Path) -> io::Result<Vec<Event>> {
     };
     let mut events = whole
         .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .filter(|line| !line.is_empty())
-        .map(parse_event)
+        .enumerate()
+        .map(|(n, line)| (n + 1, line.trim_ascii()))
+        .filter(|(_, line)| !line.is_empty())
+        .map(|(n, line)| {
+            parse_event(line)
+                .map_err(|e| io::Error::new(e.kind(), format!("line {n} is not an event: {e}")))
+        })
         .collect::<io::Result<Vec<_>>>()?;
     let rest = rest.trim_ascii();
     if !rest.is_empty() {
@@ -451,7 +511,10 @@ fn parse_line(line: &[u8], terminated: bool) -> io::Result<Option<Event>> {
     match parse_event(line) {
         Ok(event) => Ok(Some(event)),
         Err(_) if !terminated => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("the last line is not an event: {e}"),
+        )),
     }
 }
 
@@ -678,6 +741,62 @@ mod tests {
         // A whole line that is not an event is still an error, even before a torn one.
         let err = last_of(b"{\"seq\":1}\nnot json\n{\"seq\":3").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// What `open` and an `append` make of a log whose writer died mid-line: the torn line
+    /// goes, a whole one missing its `\n` stays, and the next event is a line of its own.
+    #[test]
+    fn test_open_ends_a_torn_last_line() {
+        let nuls = [0u8; 1976];
+        let half = b"{\"v\":1,\"seq\":2,\"ty";
+        let whole = b"{\"seq\":2}";
+        for (torn, seqs) in [
+            (&nuls[..], vec![1, 2]),
+            (&half[..], vec![1, 2]),
+            (&whole[..], vec![1, 2, 3]),
+            (&b""[..], vec![1, 2]),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join(EVENTS_FILE);
+            let mut text = b"{\"seq\":1}\n".to_vec();
+            text.extend_from_slice(torn);
+            fs::write(&path, &text).unwrap();
+            let mut log = EventLog::open(dir.path(), "r", "m", "emit").unwrap();
+            log.append("interrupted", json!({ "cause": "crash" }))
+                .unwrap();
+            let events = read_events(dir.path()).unwrap();
+            let got: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+            assert_eq!(got, seqs, "{torn:?}");
+            assert!(is_type(events.last().unwrap(), "interrupted"));
+            assert!(!fs::read(&path).unwrap().contains(&0));
+        }
+    }
+
+    #[test]
+    fn test_events_that_change_a_run_are_synced() {
+        let dir = TempDir::new().unwrap();
+        let mut log = EventLog::open(dir.path(), "r", "m", "emit").unwrap();
+        SYNCS.set(0);
+        for (kind, synced) in [
+            ("transition", 1),
+            ("script", 0),
+            ("decision", 0),
+            ("waiting", 1),
+            ("received", 1),
+            ("interrupted", 1),
+            ("run_finished", 1),
+        ] {
+            log.append(kind, json!({})).unwrap();
+            assert_eq!(SYNCS.replace(0), synced, "{kind}");
+        }
+    }
+
+    #[test]
+    fn test_a_bad_line_is_named_by_its_number() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join(EVENTS_FILE), b"{\"seq\":1}\nnot json\n").unwrap();
+        let err = read_events(dir.path()).unwrap_err().to_string();
+        assert!(err.starts_with("line 2 is not an event: "), "{err}");
     }
 
     #[test]

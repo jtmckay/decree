@@ -363,7 +363,7 @@
     },
     "waiting": {
       "title": "waiting",
-      "description": "The run is paused: in a `reply` state for a reply, or in a `machine` or `model` state for its child run.",
+      "description": "The run is paused: in a `reply` state for a reply, in a `machine` or `model` state for its child run, or in a script's state for its next attempt.",
       "required": ["type", "state"],
       "properties": {
         "type": { "const": "waiting", "description": "Always `waiting`." },
@@ -417,7 +417,7 @@
     },
     "received": {
       "title": "received",
-      "description": "An external event arrived for a waiting run: a reply, a timeout, or a finished child run.",
+      "description": "An external event arrived for a waiting run: a reply, a timeout, a finished child run, or the time of a script's next attempt.",
       "required": ["type", "event", "span_id"],
       "properties": {
         "type": { "const": "received", "description": "Always `received`." },

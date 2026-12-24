@@ -561,11 +561,16 @@ pub struct Claim {
     pub message: Result<Message, MessageError>,
     /// Why frontmatter `id` was not used: it cannot name a run folder, or has a run.
     pub id_problem: Option<String>,
+    /// The run's lock, held since before the message was its: from its claim on, the run is
+    /// `active` to every reader, never one with no events and no lock, which reads as
+    /// interrupted.
+    pub lock: RunLock,
 }
 
 /// Claim `inbox/<file>`: create `runs/<id>/` (frontmatter `id`, else a new id) and rename the
-/// file to `runs/<id>/message.md`. The rename is the claim: `None` means another process
-/// won, or is claiming a message with this `id` right now. A frontmatter `id` that cannot
+/// file to `runs/<id>/message.md`, holding the run's lock. The rename is the claim: `None`
+/// means another process won, or is claiming a message with this `id` right now. A folder a
+/// crash left between the two is claimed as if it were new. A frontmatter `id` that cannot
 /// name a run folder, or that already has a run, is replaced by a new id, so the message is
 /// still claimed and its run can be failed with the reason.
 pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageError> {
@@ -589,12 +594,13 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
                     mark_open(decree_dir, id)?;
                     (id.clone(), dir)
                 }
-                // Another process created the folder and is about to rename the file.
+                // Another process created the folder and is about to rename the file, or
+                // crashed before it did: its lock, below, tells.
                 Err(e)
                     if e.kind() == io::ErrorKind::AlreadyExists
                         && !dir.join(MESSAGE_FILE).exists() =>
                 {
-                    return Ok(None)
+                    (id.clone(), dir)
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     id_problem = Some(format!("`id` {id} already has a run"));
@@ -612,20 +618,31 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
             create_run_dir(decree_dir)?
         }
     };
+    let lock = match RunLock::acquire(&run_dir) {
+        Ok(Some(lock)) => lock,
+        // Another claim of it holds the lock, or has just undone itself.
+        Ok(None) => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(&run_dir)(e)),
+    };
     let target = run_dir.join(MESSAGE_FILE);
     match std::fs::rename(&path, &target) {
         Ok(()) => crate::socket::look(decree_dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let _ = std::fs::remove_dir(&run_dir);
-            let _ = crate::open::remove(decree_dir, &id);
-            return Ok(None);
-        }
         Err(e) => {
-            let _ = std::fs::remove_dir(&run_dir);
-            let _ = crate::open::remove(decree_dir, &id);
-            return Err(io_err(&path)(e));
+            // A folder another process claimed first holds its message, and stays.
+            if !target.exists() {
+                let _ = crate::open::remove(decree_dir, &id);
+                drop(lock);
+                let _ = std::fs::remove_dir(&run_dir);
+            }
+            return match e.kind() {
+                io::ErrorKind::NotFound => Ok(None),
+                _ => Err(io_err(&path)(e)),
+            };
         }
     }
+    // The folder a crash left may have no file in `open/` yet.
+    mark_open(decree_dir, &id)?;
     // Errors name the file where it now is.
     let message = message.map_err(|e| match e {
         MessageError::Parse { line, message, .. } => MessageError::Parse {
@@ -641,6 +658,7 @@ pub fn claim(decree_dir: &Path, file: &str) -> Result<Option<Claim>, MessageErro
         file: file.to_string(),
         message,
         id_problem,
+        lock,
     }))
 }
 
@@ -657,65 +675,130 @@ pub fn is_valid_id(id: &str) -> bool {
 /// The run lock in a run folder (docs/reference/messages.md, Run lock).
 pub const LOCK_FILE: &str = ".lock";
 
-/// What a run's `.lock` says (docs/reference/messages.md, Run lock).
+/// What a run's `.lock` says (docs/reference/messages.md, Run lock): whether a process holds
+/// the `flock` on it. The pid in it only names the holder to a person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
     /// No lock: no process is stepping the run.
     Free,
-    /// The lock holds this live pid: the run is `active`.
+    /// A process holds the lock, and wrote this pid in it (0 when it cannot be read): the run
+    /// is `active`.
     Live(u32),
-    /// The lock's process is gone, or the lock holds no pid: a crash left it.
+    /// Nobody holds the lock: its process is gone, and a crash left the file.
     Stale,
 }
 
-/// Read the `.lock` in `run_dir` and check its pid with `kill(pid, 0)`.
+/// Read the `.lock` in `run_dir`, trying its `flock`: the kernel frees a dead process's lock,
+/// whatever process has its pid now, or in whatever container it ran.
 pub fn lock_state(run_dir: &Path) -> io::Result<LockState> {
-    match std::fs::read_to_string(run_dir.join(LOCK_FILE)) {
-        // `<pid>` or `<pid> <token>`: the first word is the process.
-        Ok(text) => Ok(
-            match text.split_whitespace().next().unwrap_or("").parse::<u32>() {
-                Ok(pid) if pid_alive(pid) => LockState::Live(pid),
-                _ => LockState::Stale,
-            },
-        ),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LockState::Free),
+    let path = run_dir.join(LOCK_FILE);
+    loop {
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(LockState::Free),
+            Err(e) => return Err(e),
+        };
+        if !try_flock(&file, libc::LOCK_SH)? {
+            return Ok(LockState::Live(lock_pid(&path)));
+        }
+        // Not held: a crash left it, unless its holder deleted it since it was opened.
+        if is_at(&file, &path)? {
+            return Ok(LockState::Stale);
+        }
+    }
+}
+
+/// The pid in the lock file at `path`, `<pid> <token>`; 0 when there is none to read.
+fn lock_pid(path: &Path) -> u32 {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let first = text.split_whitespace().next();
+    first.and_then(|w| w.parse().ok()).unwrap_or(0)
+}
+
+/// Take the `flock` `how` (`LOCK_EX` or `LOCK_SH`) on `file` without waiting: whether it is
+/// now held. It is freed when every copy of the descriptor is closed.
+pub(crate) fn try_flock(file: &std::fs::File, how: libc::c_int) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    loop {
+        // SAFETY: flock on a descriptor the caller owns; it reads no memory.
+        if unsafe { libc::flock(file.as_raw_fd(), how | libc::LOCK_NB) } == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EWOULDBLOCK) => return Ok(false),
+            Some(libc::EINTR) => {}
+            _ => return Err(err),
+        }
+    }
+}
+
+/// Free the `flock` on `file` now. Closing it is not enough: a process forked by another
+/// thread shares the open file until it execs.
+pub(crate) fn unflock(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock on a descriptor the caller owns; it reads no memory.
+    unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+}
+
+/// Whether the file at `path` is still `file`, not deleted or replaced since it was opened.
+fn is_at(file: &std::fs::File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let open = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(now) => Ok((now.dev(), now.ino()) == (open.dev(), open.ino())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
 
-/// Whether process `pid` exists. `EPERM` means it exists but belongs to another user.
-fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
-        // 0 and negative pids address process groups, not a process.
-        return false;
+/// Delete the lock at `path` if nobody holds it: whether the caller may try to take it.
+/// It is deleted under its own `flock`, so of two processes that find it stale, neither
+/// deletes the lock the other has since put there.
+fn clear_stale(path: &Path) -> io::Result<bool> {
+    // A reader (`lock_state`) holds the lock shared for an instant: that is not a holder.
+    for _ in 0..200 {
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+            Err(e) => return Err(e),
+        };
+        if try_flock(&file, libc::LOCK_EX)? {
+            if is_at(&file, path)? {
+                std::fs::remove_file(path)?;
+            }
+            return Ok(true);
+        }
+        if !try_flock(&file, libc::LOCK_SH)? {
+            return Ok(false);
+        }
+        drop(file);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    // SAFETY: signal 0 only checks that the process exists.
-    let sent = unsafe { libc::kill(pid, 0) } == 0;
-    sent || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    Ok(false)
 }
 
-/// A held run lock: `runs/<id>/.lock` holding this process's id and a token of its own.
-/// Dropping it deletes the lock, so a run that finishes, waits, is interrupted by a signal or
-/// hits an error releases it; only a killed process leaves a stale one behind.
+/// A held run lock: an exclusive `flock` on `runs/<id>/.lock`, which holds this process's id
+/// and a token of its own. Dropping it deletes the file, so a run that finishes, waits, is
+/// interrupted by a signal or hits an error releases it; only a killed process leaves the
+/// file behind, and nobody holds it then.
 #[derive(Debug)]
 pub struct RunLock {
     path: PathBuf,
-    /// What this lock's file holds: `<pid> <token>`. Threads of one process share the pid;
-    /// the token tells their locks apart, so one never deletes another's.
-    content: String,
+    /// The open file whose `flock` is the lock.
+    file: std::fs::File,
 }
 
 impl RunLock {
     /// Take the lock of the run in `run_dir` (docs/reference/messages.md, Run lock). The
-    /// lock appears whole or not at all: its content is written to a temp file first, then
-    /// hard-linked to `.lock`, which fails if `.lock` exists, so no reader ever sees an
-    /// empty lock and takes it for stale. A stale lock is deleted first; it never causes a
-    /// takeover of a live one. `Ok(None)` means another live process, or another thread of
-    /// this one, holds the lock: the run is `active`.
+    /// lock appears whole and held, or not at all: its temp file is locked and written
+    /// first, then hard-linked to `.lock`, which fails if `.lock` exists, so no reader ever
+    /// sees one that is not held yet and takes it for stale. A stale lock is deleted first;
+    /// a live one is never taken over. `Ok(None)` means another process, or another thread
+    /// of this one, holds the lock: the run is `active`.
     pub fn acquire(run_dir: &Path) -> io::Result<Option<RunLock>> {
+        use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let path = run_dir.join(LOCK_FILE);
@@ -724,47 +807,46 @@ impl RunLock {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         );
-        let tmp = run_dir.join(format!("{LOCK_FILE}.{}", content.replace(' ', ".")));
-        std::fs::write(&tmp, &content)?;
+        // The time tells apart two processes with one pid, each in its own container.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = run_dir.join(format!("{LOCK_FILE}.{}.{nanos}", content.replace(' ', ".")));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         let result = (|| {
+            if !try_flock(&file, libc::LOCK_EX)? {
+                return Ok(false);
+            }
+            file.write_all(content.as_bytes())?;
             // Two tries: the second follows deleting a stale lock. Losing again means another
             // process took the lock in between.
             for _ in 0..2 {
                 match std::fs::hard_link(&tmp, &path) {
-                    Ok(()) => {
-                        return Ok(Some(RunLock {
-                            path: path.clone(),
-                            content: content.clone(),
-                        }))
-                    }
+                    Ok(()) => return Ok(true),
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(e) => return Err(e),
                 }
-                match lock_state(run_dir)? {
-                    LockState::Live(_) => return Ok(None),
-                    LockState::Stale => match std::fs::remove_file(&path) {
-                        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                        _ => {}
-                    },
-                    LockState::Free => {}
+                if !clear_stale(&path)? {
+                    return Ok(false);
                 }
             }
-            Ok(None)
+            Ok(false)
         })();
         let _ = std::fs::remove_file(&tmp);
-        result
+        Ok(result?.then_some(RunLock { path, file }))
     }
 }
 
 impl Drop for RunLock {
     fn drop(&mut self) {
-        // Only this lock: never one another process created after a stale one, nor another
-        // thread's.
-        let ours =
-            std::fs::read_to_string(&self.path).is_ok_and(|text| text.trim() == self.content);
-        if ours {
+        // Only this lock: a run folder deleted and made again holds another's.
+        if is_at(&self.file, &self.path).unwrap_or(false) {
             let _ = std::fs::remove_file(&self.path);
         }
+        unflock(&self.file);
     }
 }
 
@@ -841,6 +923,8 @@ fn check_params(fm: &Message, m: &LoadedMachine) -> Vec<(usize, String)> {
 }
 
 /// Write `bytes` to `.<name>.tmp` beside `path`, then rename it over `path` (docs/reference/messages.md).
+/// The temp file is `fsync`ed before the rename, so a power loss leaves the old file or the
+/// new one, never an empty or torn one.
 /// The error carries the path that failed.
 pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<(), (PathBuf, io::Error)> {
     let name = path
@@ -848,7 +932,13 @@ pub fn write_replace(path: &Path, bytes: &[u8]) -> Result<(), (PathBuf, io::Erro
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let tmp = path.with_file_name(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes).map_err(|e| (tmp.clone(), e))?;
+    let write = || {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    };
+    write().map_err(|e| (tmp.clone(), e))?;
     std::fs::rename(&tmp, path).map_err(|e| (path.to_path_buf(), e))
 }
 
@@ -1388,19 +1478,10 @@ mod tests {
     fn arrive_renames_nothing_while_another_process_holds_the_inbox() {
         let dir = TempDir::new().unwrap();
         let decree = inbox(&dir, "a.md", "---\nmachine: x\n---\n");
-        let mut sleeper = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        std::fs::write(
-            decree.join("inbox").join(LOCK_FILE),
-            sleeper.id().to_string(),
-        )
-        .unwrap();
+        let held = RunLock::acquire(&decree.join("inbox")).unwrap();
+        assert!(held.is_some());
         assert!(arrive(&decree).unwrap().is_empty());
         assert!(decree.join("inbox/a.md").exists());
-        sleeper.kill().unwrap();
-        sleeper.wait().unwrap();
     }
 
     #[test]
@@ -1412,14 +1493,6 @@ mod tests {
     // --- Frontmatter parsing tests ---
 
     // --- Run lock (docs/reference/messages.md) ---
-
-    /// The pid of a process that has exited and been reaped.
-    fn dead_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
-        child.wait().unwrap();
-        pid
-    }
 
     #[test]
     fn lock_holds_the_pid_and_is_deleted_on_drop() {
@@ -1442,26 +1515,61 @@ mod tests {
         assert!(!dir.path().join(LOCK_FILE).exists());
     }
 
+    /// The holder is whoever has the `flock`, whatever pid the file names: one in another
+    /// container is held though no process here has its pid.
     #[test]
-    fn lock_with_a_live_pid_is_never_taken_over() {
-        let dir = TempDir::new().unwrap();
-        let mut sleeper = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
-        let pid = sleeper.id();
-        std::fs::write(dir.path().join(LOCK_FILE), pid.to_string()).unwrap();
-        assert_eq!(lock_state(dir.path()).unwrap(), LockState::Live(pid));
-        assert!(RunLock::acquire(dir.path()).unwrap().is_none());
-        let text = std::fs::read_to_string(dir.path().join(LOCK_FILE)).unwrap();
-        assert_eq!(text, pid.to_string());
-        sleeper.kill().unwrap();
-        sleeper.wait().unwrap();
+    fn a_held_lock_is_never_taken_over() {
+        for text in ["999999999 0", "1 0", ""] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join(LOCK_FILE);
+            std::fs::write(&path, text).unwrap();
+            let holder = std::fs::File::open(&path).unwrap();
+            assert!(try_flock(&holder, libc::LOCK_EX).unwrap());
+            let pid = lock_pid(&path);
+            assert_eq!(lock_state(dir.path()).unwrap(), LockState::Live(pid));
+            assert!(RunLock::acquire(dir.path()).unwrap().is_none());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            unflock(&holder);
+            assert_eq!(lock_state(dir.path()).unwrap(), LockState::Stale);
+        }
     }
 
+    /// Readers of a stale lock do not make it look held, and one of many takers gets it.
+    #[test]
+    fn a_stale_lock_has_one_taker_among_many() {
+        let dir = TempDir::new().unwrap();
+        for _ in 0..50 {
+            std::fs::write(dir.path().join(LOCK_FILE), "1 0").unwrap();
+            let start = std::sync::Barrier::new(8);
+            let taken: Vec<Option<RunLock>> = std::thread::scope(|s| {
+                let takers: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            lock_state(dir.path()).unwrap();
+                            RunLock::acquire(dir.path()).unwrap()
+                        })
+                    })
+                    .collect();
+                takers.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(taken.iter().flatten().count(), 1);
+            drop(taken);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
+
+    /// A crash leaves the file and frees its `flock`: the lock is stale, though its pid is
+    /// this live process's, as when a restarted container reuses it.
     #[test]
     fn stale_lock_is_replaced() {
-        for stale in [dead_pid().to_string(), String::new(), "0".to_string()] {
+        let reused = format!("{} 0", std::process::id());
+        for stale in [
+            reused,
+            "999999999 0".to_string(),
+            String::new(),
+            "0".to_string(),
+        ] {
             let dir = TempDir::new().unwrap();
             std::fs::write(dir.path().join(LOCK_FILE), &stale).unwrap();
             assert_eq!(
@@ -1483,6 +1591,7 @@ mod tests {
     fn dropping_a_lock_keeps_another_process_lock() {
         let dir = TempDir::new().unwrap();
         let lock = RunLock::acquire(dir.path()).unwrap().unwrap();
+        std::fs::remove_file(dir.path().join(LOCK_FILE)).unwrap();
         std::fs::write(dir.path().join(LOCK_FILE), "1").unwrap();
         drop(lock);
         assert!(dir.path().join(LOCK_FILE).exists());

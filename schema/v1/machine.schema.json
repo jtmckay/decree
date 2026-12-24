@@ -138,7 +138,7 @@
     },
     "dataSpec": {
       "type": "object",
-      "description": "One `data` entry, SCXML <data id>: its type, its default, which must match the type, and for a `string` an optional `enum` of the values allowed (V14).",
+      "description": "One `data` entry, SCXML <data id>: its type, its default, which must match the type, for a `string` an optional `enum` of the values allowed, and an optional `description` (V14).",
       "required": ["type", "default"],
       "additionalProperties": false,
       "properties": {

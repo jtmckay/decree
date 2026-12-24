@@ -271,7 +271,7 @@ fn an_interrupted_run_is_cancelled_and_keeps_one_run_span() {
     let waiting = events.lines().last().unwrap().to_string();
     events.truncate(events.len() - waiting.len() - 1);
     fs::write(run_dir.join("events.jsonl"), &events).unwrap();
-    fs::write(run_dir.join(".lock"), "999999999 dead\n").unwrap();
+    fs::write(run_dir.join(".lock"), "1 0").unwrap();
     p.cmd(&["daemon", "--once"]).assert().success();
     assert_eq!(p.events(RUN).last().unwrap()["type"], "interrupted");
 
@@ -307,13 +307,14 @@ fn an_unknown_finished_or_active_run_is_refused() {
     p.queue(other, "deploy");
     p.cmd(&["daemon", "--once"]).assert().success();
     let lock = p.decree().join("runs").join(other).join(".lock");
-    fs::write(&lock, format!("{} test\n", std::process::id())).unwrap();
+    let held = common::hold_lock(&lock, "1 0");
     let n = p.events(other).len();
     let out = p.cmd(&["cancel", other]).assert().code(1);
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(err.contains("is active"), "{err}");
     assert_eq!(p.events(other).len(), n);
-    fs::remove_file(&lock).unwrap();
+    // The holder died: what it left is stale, though a process has its pid.
+    drop(held);
     p.stdout(&["cancel", other], 0);
 }
 

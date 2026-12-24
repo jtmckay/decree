@@ -51,6 +51,8 @@ pub fn run(project_root: &Path, quiet: bool, select: &Select) -> Result<(), Decr
     let observer_ctx = context(project_root, &project, Arc::clone(&shutdown));
     let mut pipeline = Pipeline::new(project_root, project, shutdown, "", select)?;
     pipeline.plugin_notes = plugin_notes;
+    // Held until this daemon ends; refused if another runs any of its machines.
+    let _registered = crate::daemons::register(project_root, pipeline.filter())?;
     // Listen while it works, so a client can queue and wake; only a reason not to is shown.
     let listening = crate::socket::listen(project_root, pipeline.project(), pipeline.waker());
     if listening.server.is_none() {
@@ -164,6 +166,8 @@ pub(crate) struct Pipeline {
     env_error: Option<String>,
     /// The plugin problems last printed (`plugin_notices`), so each is printed once.
     pub(crate) plugin_notes: BTreeSet<String>,
+    /// The open runs that cannot be read, each reported once, until it can be.
+    unreadable: HashSet<String>,
     /// The runs executing in a worker thread now, each holding a slot of its machine.
     in_flight: HashSet<String>,
     /// The slot keys whose runs a file in `.decree/attention/` holds, as of the last pass.
@@ -253,6 +257,7 @@ impl Pipeline {
             machine_error: None,
             env_error: None,
             plugin_notes: BTreeSet::new(),
+            unreadable: HashSet::new(),
             in_flight: HashSet::new(),
             held: HashSet::new(),
             held_note: None,
@@ -456,7 +461,25 @@ impl Pipeline {
                  continue it with `decree retry {id}`"
             );
         }
+        for (id, why) in recovery.unreadable {
+            self.note_unreadable(id, &why);
+        }
         Ok(())
+    }
+
+    /// Print, once until it can be read again, that run `id` cannot be, for `why`. Returns
+    /// whether it was new.
+    fn note_unreadable(&mut self, id: String, why: &str) -> bool {
+        if self.unreadable.contains(&id) {
+            return false;
+        }
+        report::notice(format!(
+            "{}run {id} cannot be read and is skipped: {why}; see \
+             {DECREE_DIR}/{ATTENTION_DIR}/{id}.md",
+            self.prefix
+        ));
+        self.unreadable.insert(id);
+        true
     }
 
     /// Repeat until nothing is left and no run is executing: deliver timeouts and replies,
@@ -551,11 +574,25 @@ impl Pipeline {
     /// Every `pending` run this process runs, in `id` order: after `decree retry`, a delivered
     /// reply or timeout, a finished child, or a delivery another process made. A run another
     /// process holds is `active`, not `pending`. Only open runs are read (`.decree/open/`,
-    /// docs/reference/messages.md, Open runs).
-    pub(crate) fn pending(&self) -> Result<Vec<String>, Stop> {
+    /// docs/reference/messages.md, Open runs). One that cannot be read gets its attention
+    /// file and is skipped; once a person repaired it, its file says what it needs now.
+    pub(crate) fn pending(&mut self) -> Result<Vec<String>, Stop> {
         let mut pending = Vec::new();
         for id in open::runs(&self.ctx)? {
-            if self.ctx.status_of(&id)?.0 == RunStatus::Pending && self.may_step(&id) {
+            let status = match self.ctx.status_of(&id) {
+                Ok((status, _)) => status,
+                Err(e) => {
+                    let why = e.to_string();
+                    if self.owns(&id) && self.note_unreadable(id.clone(), &why) {
+                        attention::record_unreadable(&self.ctx, &id, &why)?;
+                    }
+                    continue;
+                }
+            };
+            if self.unreadable.remove(&id) && status != RunStatus::Active {
+                attention::record(&self.ctx, &id)?;
+            }
+            if status == RunStatus::Pending && self.may_step(&id) {
                 pending.push(id);
             }
         }
@@ -607,7 +644,7 @@ impl Pipeline {
                     .text("to")
                     .and_then(|to| reply::target_run(&self.ctx.runs_dir(), to));
                 if let Some(run) = run {
-                    if self.executing_here(&run)
+                    if self.executing(&run)
                         || self.not_yet_waiting(&run)
                         || !self.may_step(&run)
                         || !answered.insert(run)
@@ -642,17 +679,11 @@ impl Pipeline {
                 continue;
             };
             let arrived = message.text(ARRIVED_AS).map(String::from).unwrap_or(file);
-            // The run is locked here, before its worker starts, so from its claim on it is
-            // `active` to every reader (`decree status`, the `order` plugin), never a run with
-            // no events and no lock, which reads as interrupted. The worker steps it holding
-            // this lock.
-            let lock = RunLock::acquire(&claim.run_dir)
-                .map_err(|e| DecreeError::Other(format!("{}: {e}", claim.run_dir.display())))?;
             self.spawn(
                 claim.id.clone(),
                 Some(arrived),
                 slot,
-                Job::Claim(Box::new(claim), lock),
+                Job::Claim(Box::new(claim)),
             );
             progressed = true;
         }
@@ -677,22 +708,23 @@ impl Pipeline {
         Ok(progressed)
     }
 
-    /// Whether run `id` executes in this process now: dispatched here, or a child run a
-    /// worker here steps (its lock holds this process's id).
-    fn executing_here(&self, id: &str) -> bool {
+    /// Whether run `id` executes now: dispatched here, or a process, this one or another,
+    /// holds its lock.
+    fn executing(&self, id: &str) -> bool {
         self.in_flight.contains(id)
             || matches!(
                 message::lock_state(&self.ctx.runs_dir().join(id)),
-                Ok(message::LockState::Live(pid)) if pid == std::process::id()
+                Ok(message::LockState::Live(_))
             )
     }
 
     /// Whether run `id` is `active` or `pending`: it will wait again, or finish, and a reply
-    /// to it is delivered then (or rejected, once it finished).
+    /// to it is delivered then (or rejected, once it finished). So too one that cannot be
+    /// read: its reply stays queued until it is repaired.
     fn not_yet_waiting(&self, id: &str) -> bool {
         matches!(
             self.ctx.status_of(id).map(|(status, _)| status),
-            Ok(RunStatus::Active | RunStatus::Pending)
+            Ok(RunStatus::Active | RunStatus::Pending) | Err(_)
         )
     }
 
@@ -727,13 +759,11 @@ impl Pipeline {
                         Err(e) => Err(Stop::from(e)),
                     }
                 }
-                Job::Claim(claim, lock) => {
+                Job::Claim(claim) => {
                     let _slot = slot;
-                    reported(notes, &ctx, &id, || {
-                        run_claim(&ctx, &project, *claim, None, lock)
-                    })
-                    .map(Some)
-                    .map_err(Stop::from)
+                    reported(notes, &ctx, &id, || run_claim(&ctx, &project, *claim, None))
+                        .map(Some)
+                        .map_err(Stop::from)
                 }
             }))
             .unwrap_or_else(|panic| {
@@ -872,7 +902,7 @@ impl Pipeline {
         let id = claim.id.clone();
         let notes = self.report.as_ref().map(Reporter::notes);
         let outcome = reported(notes.as_ref(), &self.ctx, &id, || {
-            run_claim(&self.ctx, &self.project, claim, reply_problem, None)
+            run_claim(&self.ctx, &self.project, claim, reply_problem)
         })?;
         if matches!(&outcome, Outcome::Finished(state) if state == FAILED) {
             self.fail(&id, Some(arrived_as.as_deref().unwrap_or(&file)));
@@ -892,8 +922,8 @@ const RESCAN: std::time::Duration = std::time::Duration::from_secs(1);
 enum Job {
     /// Continue the `pending` run.
     Continue,
-    /// Run the claimed inbox message, holding its run lock when the dispatcher took it.
-    Claim(Box<Claim>, Option<RunLock>),
+    /// Run the claimed inbox message, whose run lock the claim holds.
+    Claim(Box<Claim>),
 }
 
 /// A worker's report: run `id` (claimed from `file`, if it was) stopped with `result`;
@@ -992,7 +1022,6 @@ fn run_claim(
     project: &Project,
     claim: Claim,
     reply_problem: Option<String>,
-    lock: Option<RunLock>,
 ) -> Result<Outcome, DecreeError> {
     let Claim {
         id,
@@ -1000,6 +1029,7 @@ fn run_claim(
         file,
         message,
         id_problem,
+        lock,
     } = claim;
     let mut message = match message {
         Ok(message) => message,
@@ -1049,7 +1079,7 @@ fn start(
     trigger: &str,
     file: &str,
     message: &Message,
-    lock: Option<RunLock>,
+    lock: RunLock,
 ) -> Result<Outcome, DecreeError> {
     let name = match message::validate(message, &project.machines, &project.machine_ids) {
         Ok(name) => name,
@@ -1070,7 +1100,7 @@ fn start(
         .ok_or_else(|| DecreeError::Other(format!("machine `{name}` does not load")))?;
     let input = RunInput::new(message, Some(file.to_string()));
     let executor = ctx.executor(machine, id, trigger, &input.params, message.text("parent"))?;
-    Ok(Interpreter::new(ctx, machine, executor, input)?.start_holding(lock)?)
+    Ok(Interpreter::new(ctx, machine, executor, input)?.start_holding(Some(lock))?)
 }
 
 /// Fail a run at its claim with `invalid_message` and `reason`: one `transition` event to
@@ -1101,7 +1131,9 @@ fn print_waiting(ctx: &Context, filter: &MachineFilter) -> Result<(), DecreeErro
         if !owns(ctx, filter, &id) {
             continue;
         }
-        let events = ctx.events(&id)?;
+        let Ok(events) = ctx.events(&id) else {
+            continue;
+        };
         let Some(last) = events
             .last()
             .filter(|e| is_type(e, "waiting") && crate::attention::wants_attention(e))
@@ -1264,7 +1296,7 @@ states:
         run(root, "finished-1", &[CLAIMED, failed]);
         open::add(&decree, "finished-1").unwrap();
         open::add(&decree, "gone-1").unwrap();
-        let p = pipeline(root);
+        let mut p = pipeline(root);
         assert!(p.pending().map_err(Stop::into_error).unwrap().is_empty());
         assert!(open::listed(&decree).unwrap().is_empty());
     }

@@ -5,6 +5,7 @@ pub(crate) mod commands;
 pub(crate) mod cond;
 pub(crate) mod console;
 pub(crate) mod cron;
+pub(crate) mod daemons;
 pub(crate) mod dotenv;
 pub(crate) mod duration;
 pub(crate) mod error;

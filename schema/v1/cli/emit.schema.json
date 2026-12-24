@@ -6,7 +6,8 @@
   "type": "object",
   "required": [
     "id",
-    "path"
+    "path",
+    "daemon"
   ],
   "additionalProperties": false,
   "properties": {
@@ -21,12 +22,17 @@
     "duplicate": {
       "const": true,
       "description": "Present only when nothing was queued: the message's idempotency_key was taken within the last 24 hours by the message `id` (--idempotency-key)."
+    },
+    "daemon": {
+      "type": "boolean",
+      "description": "Whether a running daemon runs the message's machine. When false, the message waits until one starts; as text, a line on stderr says so."
     }
   },
   "examples": [
     {
       "id": "D0007-1432-hello-0",
-      "path": ".decree/inbox/D0007-1432-hello-0.md"
+      "path": ".decree/inbox/D0007-1432-hello-0.md",
+      "daemon": true
     }
   ]
 }

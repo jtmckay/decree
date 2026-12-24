@@ -258,7 +258,7 @@ fn emit_event_retry_status_and_daemon_once() {
     assert_eq!(
         doc["counts"],
         serde_json::json!({ "total": 2, "active": 0, "waiting": 1, "pending": 0,
-                            "interrupted": 0, "finished": 1 })
+                            "interrupted": 0, "unreadable": 0, "finished": 1 })
     );
     let waiting = &doc["runs"]["waiting"][0];
     assert_eq!(waiting["id"], deploy.as_str());

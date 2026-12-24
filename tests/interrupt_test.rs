@@ -412,13 +412,9 @@ fn run_with_a_live_lock_is_active_and_skipped() {
         "source": "claim", "exit_code": null, "file": "a.md",
     });
     p.append("20260101T000000.000000Z-000000", "slow", "inbox", claim);
-    let mut holder = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    p.write(
-        "runs/20260101T000000.000000Z-000000/.lock",
-        &holder.id().to_string(),
+    let holder = common::hold_lock(
+        &p.run_dir("20260101T000000.000000Z-000000").join(".lock"),
+        "1 0",
     );
 
     // Neither marked as a crash nor continued, even once it is pending.
@@ -428,14 +424,11 @@ fn run_with_a_live_lock_is_active_and_skipped() {
     p.process().assert().success();
     assert_eq!(p.events("20260101T000000.000000Z-000000").len(), 2);
     assert!(p.order().is_empty());
-    assert_eq!(
-        p.read("runs/20260101T000000.000000Z-000000/.lock"),
-        holder.id().to_string()
-    );
+    assert_eq!(p.read("runs/20260101T000000.000000Z-000000/.lock"), "1 0");
 
-    // Once the holder is gone, the lock is stale and the pending run continues.
-    holder.kill().unwrap();
-    holder.wait().unwrap();
+    // Once the holder is gone, the lock is stale, though pid 1 lives, and the pending run
+    // continues.
+    drop(holder);
     fs::remove_file(p.tmp.path().join("sleep.flag")).unwrap();
     p.process().assert().success();
     assert_eq!(

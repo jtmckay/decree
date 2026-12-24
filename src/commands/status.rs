@@ -6,7 +6,8 @@
 //!   run is running now (from `.running`, docs/reference/scripts.md) and the wait of each
 //!   `waiting` run; then the queued messages. Runs finished in a state other than `failed`
 //!   are counted, not listed, and each list shows its last `SHOWN` entries, unless `--all`.
-//! - With id: the run's frontmatter, status, and its events as a table.
+//! - With id: the run's frontmatter, status, and its events as a table; for a message still
+//!   in `inbox/`, `queued` and its place among its machine's.
 //! - `--cron`: the cron files and when each fires next (`daemon start` for `@reboot`).
 //!
 //! Without an id it also lists the active runs of decree projects below the project root,
@@ -31,10 +32,9 @@ use crate::error::DecreeError;
 use crate::events::{current_state, strings, text, Event};
 use crate::interpreter::recover::RunStatus;
 use crate::interpreter::Context;
-use crate::layout::MESSAGE_FILE;
-use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR, RUNS_DIR};
+use crate::layout::{ATTENTION_DIR, DECREE_DIR, INBOX_DIR, MESSAGE_FILE, RUNS_DIR};
 use crate::machine::FAILED;
-use crate::message::{run_ids, Message};
+use crate::message::{is_queued, run_ids, Message};
 use crate::runtime::Running;
 
 /// How deep below a folder `decree status` looks for nested projects.
@@ -89,10 +89,105 @@ pub fn run(
     let Some(name) = id else {
         return overview(&ctx, &project, all, format);
     };
+    // Looked for in the inbox first: a message claimed meanwhile has its run by now.
+    if let Some(queued) = Queued::find(&ctx, &project.decree_dir, name)? {
+        return queued.show(format);
+    }
     match format {
         Format::Text => show_run(&ctx, name),
         Format::Json => run_json(&ctx, name),
     }
+}
+
+/// A message in `inbox/` that no run has claimed yet.
+struct Queued {
+    id: String,
+    message: Message,
+    machine: String,
+    /// Its place among the queued messages of its machine, the next to run being 1.
+    position: usize,
+    /// A file in `.decree/attention/` holds its machine: it will not run until the file goes.
+    held: bool,
+}
+
+impl Queued {
+    /// The queued message `id`; `None` when there is none, or it is a reply, which answers a
+    /// run and becomes none.
+    fn find(ctx: &Context, decree_dir: &Path, id: &str) -> Result<Option<Queued>, DecreeError> {
+        let file = format!("{id}.md");
+        if !is_queued(decree_dir, &file) {
+            return Ok(None);
+        }
+        let inbox = decree_dir.join(INBOX_DIR);
+        let Ok(message) = Message::read(&inbox.join(&file)) else {
+            return Ok(None);
+        };
+        if message.frontmatter.contains_key("to") {
+            return Ok(None);
+        }
+        let machine = message.machine().unwrap_or_default().to_string();
+        let mut position = 1;
+        for other in md_files(&inbox)?.iter().take_while(|f| **f < file) {
+            // One claimed meanwhile is ahead no more.
+            let ahead = Message::read(&inbox.join(other)).is_ok_and(|m| {
+                !m.frontmatter.contains_key("to") && m.machine().unwrap_or_default() == machine
+            });
+            position += usize::from(ahead);
+        }
+        let held = held(ctx, &attention::holds(ctx)?, &machine);
+        Ok(Some(Queued {
+            id: id.to_string(),
+            message,
+            machine,
+            position,
+            held,
+        }))
+    }
+
+    /// Print it as a run is, with the status `queued`, no state and no events.
+    fn show(&self, format: Format) -> Result<(), DecreeError> {
+        if format == Format::Json {
+            return print_json(&json!({
+                "id": self.id,
+                "machine": self.machine,
+                "status": QUEUED,
+                "state": null,
+                "events": [],
+                "position": self.position,
+                "held": self.held,
+            }));
+        }
+        println!("{} {}", "Message".bold(), self.id);
+        println!("  machine: {}", self.machine);
+        println!(
+            "  status: {QUEUED}, number {} of `{}`'s messages in {DECREE_DIR}/{INBOX_DIR}/",
+            self.position, self.machine
+        );
+        if self.held {
+            println!("  held by a file in {DECREE_DIR}/{ATTENTION_DIR}/ until it goes");
+        }
+        print_frontmatter(&self.message)
+    }
+}
+
+/// The status of a message no run has claimed yet.
+const QUEUED: &str = "queued";
+
+/// Whether the files in `.decree/attention/` hold `machine`: its runs and messages wait.
+fn held(ctx: &Context, holds: &attention::Holds, machine: &str) -> bool {
+    !holds.all.is_empty()
+        || holds
+            .keys
+            .contains_key(&crate::interpreter::child::slot_of(ctx, machine).0)
+}
+
+fn print_frontmatter(message: &Message) -> Result<(), DecreeError> {
+    println!("{}", "Frontmatter:".bold());
+    let yaml = serde_norway::to_string(&message.frontmatter)?;
+    for line in yaml.lines() {
+        println!("  {line}");
+    }
+    Ok(())
 }
 
 fn no_run(id: &str) -> DecreeError {
@@ -177,19 +272,16 @@ fn overview(
 ) -> Result<(), DecreeError> {
     let mut groups: Vec<(RunStatus, Row)> = Vec::new();
     let mut finished: BTreeMap<String, Vec<Row>> = BTreeMap::new();
+    // The runs that cannot be read, each with why: listed, and the others still shown.
+    let mut unreadable: Vec<(&String, String)> = Vec::new();
     // What the files in `.decree/attention/` hold: a held machine's runs and messages wait.
     let holds = attention::holds(ctx)?;
-    let held = |machine: &str| {
-        !holds.all.is_empty()
-            || holds
-                .keys
-                .contains_key(&crate::interpreter::child::slot_of(ctx, machine).0)
-    };
+    let held = |machine: &str| held(ctx, &holds, machine);
     let ids = run_ids(&ctx.runs_dir())?;
     let retry = |_: &str| Detail::Retry;
     for id in &ids {
         // A finished run: its last line, `run_finished`, names its machine and final state.
-        if let Some(last) = ctx.run_finished(id)? {
+        if let Ok(Some(last)) = ctx.run_finished(id) {
             let state = field(Some(&last), "state").to_string();
             // A run `decree cancel` ended is in `failed`, but counted apart: nobody needs to
             // look at it.
@@ -208,7 +300,13 @@ fn overview(
             finished.entry(group).or_default().push(row);
             continue;
         }
-        let (status, events) = ctx.status_of(id)?;
+        let (status, events) = match ctx.status_of(id) {
+            Ok(read) => read,
+            Err(e) => {
+                unreadable.push((id, e.to_string()));
+                continue;
+            }
+        };
         let state = current_state(&events).unwrap_or("-").to_string();
         let run_dir = ctx.runs_dir().join(id);
         let detail = match status {
@@ -319,6 +417,12 @@ fn overview(
             counts[status.as_str()] = rows.len().into();
             runs[status.as_str()] = rows.iter().map(|r| r.json()).collect::<Vec<_>>().into();
         }
+        counts["unreadable"] = unreadable.len().into();
+        runs["unreadable"] = unreadable
+            .iter()
+            .map(|(id, why)| json!({ "id": id, "error": why }))
+            .collect::<Vec<_>>()
+            .into();
         counts["finished"] = finished.values().map(Vec::len).sum::<usize>().into();
         runs["finished"] = finished
             .iter()
@@ -384,6 +488,12 @@ fn overview(
                 })
                 .collect();
             println!("    by machine: {}", each.join(", "));
+        }
+    }
+    if !unreadable.is_empty() {
+        println!("  unreadable: {}", unreadable.len());
+        for (id, why) in &unreadable {
+            println!("    {}  {why}", id.dimmed());
         }
     }
     let total: usize = finished.values().map(Vec::len).sum();
@@ -493,10 +603,12 @@ fn active_rows(root: &Path) -> Result<Vec<Row>, DecreeError> {
     let ctx = context(root, &project, Arc::new(AtomicBool::new(false)));
     let mut rows = Vec::new();
     for id in run_ids(&ctx.runs_dir())? {
-        if ctx.run_finished(&id)?.is_some() {
+        if matches!(ctx.run_finished(&id), Ok(Some(_))) {
             continue;
         }
-        let (status, events) = ctx.status_of(&id)?;
+        let Ok((status, events)) = ctx.status_of(&id) else {
+            continue;
+        };
         if status != RunStatus::Active {
             continue;
         }
@@ -582,8 +694,8 @@ fn running_line(id: &str, r: &Running) -> String {
     )
 }
 
-/// The wait of a `waiting` run, from its last event: its wait id and options, or the
-/// child run it waits for.
+/// The wait of a `waiting` run, from its last event: its wait id and options, the child run
+/// it waits for, or its script's next attempt.
 fn wait_line(last: &Event) -> String {
     let child = field(Some(last), "child");
     if !child.is_empty() {
@@ -637,15 +749,9 @@ fn show_run(ctx: &Context, id: &str) -> Result<(), DecreeError> {
         println!("  {}", retry_line(id));
     }
 
-    println!("{}", "Frontmatter:".bold());
     match Message::read(&run_dir.join(MESSAGE_FILE)) {
-        Ok(m) => {
-            let yaml = serde_norway::to_string(&m.frontmatter)?;
-            for line in yaml.lines() {
-                println!("  {line}");
-            }
-        }
-        Err(e) => println!("  ({e})"),
+        Ok(m) => print_frontmatter(&m)?,
+        Err(e) => println!("{}\n  ({e})", "Frontmatter:".bold()),
     }
 
     println!("{}", "Events:".bold());

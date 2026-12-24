@@ -9,7 +9,8 @@
 //!
 //! One daemon per project owns the socket: the one holding the exclusive `flock` on
 //! `cache/daemon.lock`, taken at start and held until it exits, as `flock(1)` and daemons
-//! that lock their pidfile do. One that cannot take it polls without the socket. The socket's mode lets connect exactly those who may write `inbox/`.
+//! that lock their pidfile do. One that cannot take it polls without the socket, and tries again
+//! at each pass. The socket's mode lets connect exactly those who may write `inbox/`.
 //!
 //! Each connection is served on its own thread, requests in the order received, so a slow
 //! client never delays a run. A request that queued something, and every `wake`, wakes the
@@ -109,6 +110,8 @@ pub(crate) struct Listening {
     pub(crate) server: Option<Server>,
     /// What to print after `decree daemon: `: where it listens, or why it does not.
     pub(crate) line: String,
+    /// Another daemon serves the socket now: worth asking again, for once it ends.
+    pub(crate) elsewhere: bool,
     /// The owner's lock (`cache/daemon.lock`) when this daemon owns the socket but could
     /// not listen on it (a path too long, a bind that failed): still held, so no other
     /// daemon takes the socket from under it. A listening owner's lock is in its `Server`.
@@ -127,15 +130,19 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
     let not = |line: String, owner: Option<File>| Listening {
         server: None,
         line,
+        elsewhere: false,
         _owner: owner,
     };
     let lock = match own(&project_root.join(DECREE_DIR).join(CACHE_DIR)) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            return not(
-                format!("{shown} is served by another daemon; this one polls"),
-                None,
-            )
+            return Listening {
+                elsewhere: true,
+                ..not(
+                    format!("{shown} is served by another daemon; this one polls"),
+                    None,
+                )
+            }
         }
         Err(e) => {
             return not(
@@ -187,6 +194,7 @@ pub(crate) fn listen(project_root: &Path, project: Arc<Project>, waker: Waker) -
             _lock: lock,
         }),
         line: format!("listening on {shown}"),
+        elsewhere: false,
         _owner: None,
     }
 }

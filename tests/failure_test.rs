@@ -345,7 +345,7 @@ fn sigterm_during_a_script_interrupts_the_run_and_decree_retry_reruns_the_script
 // ---------------------------------------------------------------
 
 #[test]
-fn two_processes_at_once_the_second_skips_the_active_run() {
+fn a_second_daemon_for_the_same_machines_is_refused() {
     let p = Project::new(&[("slow", SLOW)], &[("record", RECORD), ("work", WORK)]);
     p.queue(
         "20260101T000000.000000Z-000000.md",
@@ -354,7 +354,23 @@ fn two_processes_at_once_the_second_skips_the_active_run() {
     let (mut first, _) = p.working("20260101T000000.000000Z-000000");
     let before = p.events("20260101T000000.000000Z-000000");
 
-    p.cmd(&["daemon", "--once"]).assert().code(0);
+    for args in [
+        &["daemon", "--once"][..],
+        &["daemon"],
+        &["daemon", "--machine", "slow"],
+    ] {
+        let out = p.cmd(args).assert().code(75);
+        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+        assert!(
+            err.contains(&format!(
+                "error: another daemon owns this project: pid {}; it runs every machine, and \
+                 this one would run ",
+                first.id()
+            )),
+            "{args:?}: {err}"
+        );
+        assert!(out.get_output().stdout.is_empty(), "{args:?}");
+    }
     assert_eq!(
         p.events("20260101T000000.000000Z-000000"),
         before,
@@ -380,6 +396,26 @@ fn two_processes_at_once_the_second_skips_the_active_run() {
         ]
     );
     assert_eq!(p.order().len(), 5, "{:?}", p.order());
+    // The first ended: the next is not refused.
+    p.cmd(&["daemon", "--once"]).assert().code(0);
+}
+
+/// A daemon that was killed leaves its registration's file, which holds nobody back.
+#[test]
+fn a_killed_daemon_does_not_refuse_the_next() {
+    let p = Project::new(&[("slow", SLOW)], &[("record", RECORD), ("work", WORK)]);
+    let id = "20260101T000000.000000Z-000000";
+    p.queue(
+        &format!("{id}.md"),
+        &format!("---\nid: {id}\nmachine: slow\n---\n"),
+    );
+    let (mut first, _) = p.working(id);
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let out = p.cmd(&["daemon", "--once"]).assert();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(!err.contains("another daemon owns"), "{err}");
+    assert_eq!(p.events(id).last().unwrap()["type"], "interrupted");
 }
 
 // ---------------------------------------------------------------

@@ -234,3 +234,16 @@ pub fn drop_default_plugins(root: &Path) {
         assert!(out.status.success(), "{args:?}: {out:?}");
     }
 }
+
+/// Hold the run lock at `path` as a decree process does, an exclusive `flock` on the file,
+/// until the returned file is dropped (`text` is the `<pid> <token>` in it).
+#[allow(dead_code)]
+pub fn hold_lock(path: &Path, text: &str) -> std::fs::File {
+    use std::os::fd::AsRawFd;
+    std::fs::write(path, text).unwrap();
+    let file = std::fs::File::open(path).unwrap();
+    // SAFETY: flock on a descriptor this function owns.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_eq!(rc, 0, "{} is already held", path.display());
+    file
+}

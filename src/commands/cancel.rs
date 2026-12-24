@@ -1,5 +1,5 @@
 //! `decree cancel <id> [-m <note>] [--format <text|json>]` (docs/reference/cli.md, Cancel):
-//! end a run that is `waiting`, `pending` or `interrupted`, and every unfinished child run
+//! end a run that is queued, `waiting`, `pending` or `interrupted`, and every unfinished child run
 //! below it, as GitHub Actions' and Temporal's cancel do. Each ends in `failed`: a
 //! `transition` with `event: "cancel"` and `source: "cancel"`, then `run_finished` with
 //! `cancelled: true`. No script runs, as on a signal: a cancelled run's work stops where it
@@ -23,7 +23,7 @@ use crate::commands::print_json;
 use crate::commands::process::context;
 use crate::error::DecreeError;
 use crate::events::{current_state, first_text, text, EventLog};
-use crate::interpreter::recover::{mirror_state, RunStatus};
+use crate::interpreter::recover::{claim_unstarted, mirror_state, RunStatus};
 use crate::interpreter::{io_err, Context};
 use crate::layout::{DECREE_DIR, HOLD_FILE, INBOX_DIR, MESSAGE_FILE};
 use crate::machine::FAILED;
@@ -41,6 +41,13 @@ pub fn run(
     let project = Project::load(project_root)?;
     let ctx = context(project_root, &project, Arc::new(AtomicBool::new(false)));
     let runs_dir = ctx.runs_dir();
+    if is_valid_id(id) && cancel_queued(&ctx, &project, id, note)? {
+        if format == Format::Json {
+            return print_json(&json!({ "cancelled": [id] }));
+        }
+        println!("cancelled queued message {id}; nothing of it ran");
+        return Ok(());
+    }
     if !is_valid_id(id) || !runs_dir.join(id).is_dir() {
         return Err(DecreeError::MessageNotFound(id.to_string()));
     }
@@ -100,6 +107,7 @@ pub fn run(
     }
     let parent = Message::read(&runs_dir.join(id).join(MESSAGE_FILE))
         .ok()
+        .filter(|m| m.text("trigger") == Some("invoke"))
         .and_then(|m| m.text("parent").map(String::from));
     if let Some(parent) = parent {
         println!("its parent run {parent} continues with `error`, as for a child run that failed");
@@ -107,9 +115,62 @@ pub fn run(
     Ok(())
 }
 
-/// Run `id` and every unfinished run below it (a child run names its parent in `parent:`),
-/// parents before their children.
-fn unfinished_tree(ctx: &Context, id: &str) -> Result<Vec<String>, DecreeError> {
+/// Cancel message `id` if it is still queued: claim it, as a daemon would, and end its run
+/// before anything of it runs, so the history shows it and `decree retry` can still run it.
+/// Returns whether it was queued; `false` when a daemon claimed it first. A reply is not
+/// cancelled: it is no run.
+fn cancel_queued(
+    ctx: &Context,
+    project: &Project,
+    id: &str,
+    note: Option<&str>,
+) -> Result<bool, DecreeError> {
+    let file = format!("{id}.md");
+    let path = project.decree_dir.join(INBOX_DIR).join(&file);
+    if !message::is_queued(&project.decree_dir, &file) {
+        return Ok(false);
+    }
+    let shown = format!("{DECREE_DIR}/{INBOX_DIR}/{file}");
+    let message = match Message::read(&path) {
+        Ok(message) => message,
+        Err(message::MessageError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(false)
+        }
+        Err(e) => {
+            return Err(DecreeError::Other(format!(
+                "{e}; delete {shown} to drop the message"
+            )))
+        }
+    };
+    if message.frontmatter.contains_key("to") {
+        return Err(DecreeError::Other(format!(
+            "{id} is a queued reply, not a run; delete {shown} to take it back"
+        )));
+    }
+    let name = message.machine().unwrap_or_default();
+    let Some(machine) = project.machines.get(name) else {
+        return Err(DecreeError::Other(format!(
+            "queued message {id}: machine `{name}` is not loaded; delete {shown} to drop it"
+        )));
+    };
+    let Some(claim) = message::claim(&project.decree_dir, &file)? else {
+        return Ok(false);
+    };
+    let mut message = message;
+    if !message.frontmatter.contains_key("trigger") {
+        message.set("trigger", "inbox");
+        message.write(&claim.run_dir.join(MESSAGE_FILE))?;
+    }
+    let arrived = message.text(message::ARRIVED_AS).unwrap_or(&file);
+    claim_unstarted(&claim.run_dir, id, machine, &message, Some(arrived))?;
+    cancel_one(ctx, id, note)?;
+    Ok(true)
+}
+
+/// Each run with child runs, and those runs in id order.
+pub(crate) fn children(ctx: &Context) -> Result<BTreeMap<String, Vec<String>>, DecreeError> {
     let runs_dir = ctx.runs_dir();
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for run in message::run_ids(&runs_dir)? {
@@ -120,6 +181,13 @@ fn unfinished_tree(ctx: &Context, id: &str) -> Result<Vec<String>, DecreeError> 
             children.entry(parent).or_default().push(run);
         }
     }
+    Ok(children)
+}
+
+/// Run `id` and every unfinished run below it (a child run names its parent in `parent:`),
+/// parents before their children.
+fn unfinished_tree(ctx: &Context, id: &str) -> Result<Vec<String>, DecreeError> {
+    let children = children(ctx)?;
     let mut tree = vec![id.to_string()];
     let mut i = 0;
     while i < tree.len() {

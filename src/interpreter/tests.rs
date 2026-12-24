@@ -1211,7 +1211,11 @@ fn recover_marks_a_crashed_run_once_and_never_continues_it() {
         "transition",
         json!({"from": null, "event": "claimed", "to": "a", "source": "claim", "exit_code": null}),
     );
-    fs::write(p.run_dir().join(LOCK_FILE), "999999999").unwrap();
+    fs::write(
+        p.run_dir().join(LOCK_FILE),
+        format!("{} 0", std::process::id()),
+    )
+    .unwrap();
     let found = recover(&p.ctx(), |_| true).unwrap();
     assert_eq!(found.crashed, [(RUN_ID.to_string(), "a".to_string())]);
     assert!(found.pending.is_empty());
@@ -1246,11 +1250,9 @@ fn recover_leaves_an_active_run_alone_and_resume_refuses_it() {
         "transition",
         json!({"from": null, "event": "claimed", "to": "a", "source": "claim", "exit_code": null}),
     );
-    let mut holder = std::process::Command::new("sleep")
-        .arg("30")
-        .spawn()
-        .unwrap();
-    fs::write(p.run_dir().join(LOCK_FILE), holder.id().to_string()).unwrap();
+    fs::write(p.run_dir().join(LOCK_FILE), "1 0").unwrap();
+    let holder = fs::File::open(p.run_dir().join(LOCK_FILE)).unwrap();
+    assert!(crate::message::try_flock(&holder, libc::LOCK_EX).unwrap());
     assert_eq!(status_of(&p), RunStatus::Active);
     assert_eq!(recover(&p.ctx(), |_| true).unwrap(), Recovery::default());
     assert_eq!(p.events().len(), 1);
@@ -1265,10 +1267,8 @@ fn recover_leaves_an_active_run_alone_and_resume_refuses_it() {
     assert!(p.order().is_empty());
     assert_eq!(
         fs::read_to_string(p.run_dir().join(LOCK_FILE)).unwrap(),
-        holder.id().to_string()
+        "1 0"
     );
-    holder.kill().unwrap();
-    holder.wait().unwrap();
 }
 
 #[test]

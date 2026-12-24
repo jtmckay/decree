@@ -127,10 +127,13 @@ fn follow(ctx: &Context, mut follower: Follower, out: &mut impl Write) -> Result
 fn active_run(ctx: &Context) -> Result<Option<String>, DecreeError> {
     let mut child = None;
     for id in run_ids(&ctx.runs_dir())? {
-        if ctx.run_finished(&id)?.is_some() {
+        if matches!(ctx.run_finished(&id), Ok(Some(_))) {
             continue;
         }
-        let (status, events) = ctx.status_of(&id)?;
+        // One that cannot be read is not stepped, so there is nothing to follow.
+        let Ok((status, events)) = ctx.status_of(&id) else {
+            continue;
+        };
         if status != RunStatus::Active {
             continue;
         }
@@ -274,8 +277,8 @@ impl Follower {
     }
 }
 
-/// Whether run `id` goes on: `active` or `pending`, or waiting for a child run that goes on
-/// itself. A finished child leaves its parent `pending` until it is continued.
+/// Whether run `id` goes on: `active` or `pending`, or waiting for a script's next attempt or for a child run
+/// that goes on itself. A finished child leaves its parent `pending` until it is continued.
 fn is_live(ctx: &Context, id: &str) -> Result<bool, DecreeError> {
     Ok(match ctx.status_of(id)?.0 {
         RunStatus::Active | RunStatus::Pending => true,

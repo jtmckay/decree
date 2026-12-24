@@ -50,7 +50,16 @@ pub fn run(
             tracestate: var(TRACESTATE_ENV),
         },
     )?;
-    print_emitted(&project.decree_dir, &emitted, format)
+    let daemon = crate::daemons::runs(project_root, &emitted.machine);
+    print_emitted(&project.decree_dir, &emitted, daemon, format)?;
+    if !daemon && !emitted.duplicate {
+        eprintln!(
+            "decree emit: no daemon that runs `{}` is running; the message waits for \
+             `decree daemon --once` or `decree daemon`",
+            emitted.machine
+        );
+    }
+    Ok(())
 }
 
 /// What a message to queue is made from: `decree emit`'s stdin and environment, or the
@@ -104,6 +113,8 @@ pub(crate) struct Emitted {
     pub(crate) id: String,
     /// Nothing was queued: the message's `idempotency_key` was taken within 24 hours.
     pub(crate) duplicate: bool,
+    /// The machine the message is for.
+    pub(crate) machine: String,
 }
 
 /// Check `e` as `decree emit` does and queue the message it makes (docs/reference/cli.md,
@@ -191,14 +202,18 @@ pub(crate) fn emit(project: &Project, e: Emit<'_>) -> Result<Emitted, DecreeErro
     }
 
     // A full queue refuses the message and writes nothing (exit 75): the sender keeps it.
-    match admission::admit(&project.decree_dir, &project.machines, &mut message)? {
+    let admitted = admission::admit(&project.decree_dir, &project.machines, &mut message)?;
+    let machine = message.machine().unwrap_or_default().to_string();
+    match admitted {
         Admission::Queued(id) => Ok(Emitted {
             id,
             duplicate: false,
+            machine,
         }),
         Admission::Duplicate(id) => Ok(Emitted {
             id,
             duplicate: true,
+            machine,
         }),
         Admission::Full {
             machine,
@@ -280,28 +295,33 @@ pub(crate) fn print_queued(id: &str, format: Format) -> Result<(), DecreeError> 
     }
 }
 
-/// Print what `emit` did: the id alone as text, or as `{ "id", "path" }`, with
-/// `"duplicate": true` when the message was a retry of the one with that id, whose `path` is
-/// where that message is now: `inbox/<id>.md` while queued, else its run's `message.md`.
-fn print_emitted(decree_dir: &Path, emitted: &Emitted, format: Format) -> Result<(), DecreeError> {
-    if !emitted.duplicate {
-        return print_queued(&emitted.id, format);
-    }
+/// Print what `emit` did: the id alone as text, or as `{ "id", "path", "daemon" }`, `daemon`
+/// saying whether a running daemon runs its machine, with `"duplicate": true` when the message
+/// was a retry of the one with that id, whose `path` is where that message is now:
+/// `inbox/<id>.md` while queued, else its run's `message.md`.
+fn print_emitted(
+    decree_dir: &Path,
+    emitted: &Emitted,
+    daemon: bool,
+    format: Format,
+) -> Result<(), DecreeError> {
     let id = &emitted.id;
-    match format {
-        Format::Text => {
-            println!("{id}");
-            Ok(())
-        }
-        Format::Json => {
-            let path = if decree_dir.join(INBOX_DIR).join(format!("{id}.md")).exists() {
-                format!("{DECREE_DIR}/{INBOX_DIR}/{id}.md")
-            } else {
-                format!("{DECREE_DIR}/{RUNS_DIR}/{id}/{MESSAGE_FILE}")
-            };
-            print_json(&serde_json::json!({ "id": id, "path": path, "duplicate": true }))
-        }
+    if format == Format::Text {
+        println!("{id}");
+        return Ok(());
     }
+    let queued = format!("{DECREE_DIR}/{INBOX_DIR}/{id}.md");
+    if !emitted.duplicate {
+        return print_json(&serde_json::json!({ "id": id, "path": queued, "daemon": daemon }));
+    }
+    let path = if decree_dir.join(INBOX_DIR).join(format!("{id}.md")).exists() {
+        queued
+    } else {
+        format!("{DECREE_DIR}/{RUNS_DIR}/{id}/{MESSAGE_FILE}")
+    };
+    print_json(&serde_json::json!({
+        "id": id, "path": path, "duplicate": true, "daemon": daemon
+    }))
 }
 
 /// `machine` must be in the `emits` of state `state` of machine `from` (docs/reference/README.md, Architecture).

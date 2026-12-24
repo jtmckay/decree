@@ -80,6 +80,18 @@ impl MachineFilter {
         }
     }
 
+    /// Whether a process with this filter and one with `other` would both run some machine.
+    /// Two that each leave some out both run the rest, and any work whose machine cannot be
+    /// read (`runs`).
+    pub fn overlaps(&self, other: &MachineFilter) -> bool {
+        use MachineFilter::{All, Except, Only};
+        match (self, other) {
+            (Only(a), Only(b)) => !a.is_disjoint(b),
+            (Only(only), Except(except)) | (Except(except), Only(only)) => !only.is_subset(except),
+            (All, _) | (_, All) | (Except(_), Except(_)) => true,
+        }
+    }
+
     pub fn is_all(&self) -> bool {
         matches!(self, MachineFilter::All)
     }
@@ -168,6 +180,19 @@ impl MachineFilter {
                 unknown.join(", ")
             ))),
         }
+    }
+}
+
+/// `every machine`, ``only `a`, `b` `` or ``every machine but `a` ``.
+impl std::fmt::Display for MachineFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (before, names) = match self {
+            MachineFilter::All => return f.write_str("every machine"),
+            MachineFilter::Only(names) => ("only", names),
+            MachineFilter::Except(names) => ("every machine but", names),
+        };
+        let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+        write!(f, "{before} {}", names.join(", "))
     }
 }
 
@@ -279,6 +304,27 @@ mod tests {
         let except = MachineFilter::Except(set(&["a"]));
         assert!(!except.runs(Some("a")) && except.runs(Some("b")) && except.runs(None));
         assert!(MachineFilter::All.runs(None));
+    }
+
+    #[test]
+    fn filters_overlap_when_both_run_a_machine() {
+        let only = |names: &[&str]| MachineFilter::Only(set(names));
+        let except = |names: &[&str]| MachineFilter::Except(set(names));
+        for (a, b, overlap) in [
+            (MachineFilter::All, MachineFilter::All, true),
+            (MachineFilter::All, only(&["a"]), true),
+            (MachineFilter::All, except(&["a"]), true),
+            (only(&["a"]), only(&["b"]), false),
+            (only(&["a", "b"]), only(&["b", "c"]), true),
+            (only(&["a"]), except(&["a", "b"]), false),
+            (only(&["a", "c"]), except(&["a", "b"]), true),
+            (except(&["a"]), except(&["b"]), true),
+        ] {
+            assert_eq!(a.overlaps(&b), overlap, "{a} and {b}");
+            assert_eq!(b.overlaps(&a), overlap, "{b} and {a}");
+        }
+        assert_eq!(only(&["b", "a"]).to_string(), "only `a`, `b`");
+        assert_eq!(except(&["a"]).to_string(), "every machine but `a`");
     }
 
     #[test]

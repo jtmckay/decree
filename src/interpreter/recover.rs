@@ -14,7 +14,9 @@ use crate::events::{
 };
 use crate::layout::{DECREE_DIR, MESSAGE_FILE};
 use crate::machine::{LoadedMachine, FAILED};
-use crate::message::{lock_state, run_ids, LockState, Message, MessageError, LOCK_FILE};
+use crate::message::{
+    lock_state, run_ids, LockState, Message, MessageError, RunLock, ARRIVED_AS, LOCK_FILE,
+};
 use crate::open;
 use crate::runtime::{Running, RUNNING_FILE};
 
@@ -26,17 +28,32 @@ pub struct Recovery {
     pub crashed: Vec<(String, String)>,
     /// `pending` runs, in `id` order: `process` and `daemon` continue them.
     pub pending: Vec<String>,
+    /// Runs that cannot be read (an `events.jsonl` with a line that is no event), with why:
+    /// each has an attention file and is left alone, and the other runs go on.
+    pub unreadable: Vec<(String, String)>,
+}
+
+/// What `recover_one` did with a run.
+enum Recovered {
+    /// It was interrupted by a crash in this state, and now says so.
+    Crashed(String),
+    Pending,
+    /// Nothing to do: it waits, it is active, or its machine is gone.
+    Left,
 }
 
 /// What `process` and `daemon` do when they start (docs/reference/messages.md, Run status). Every run that
 /// is `interrupted` but whose last event is not already `interrupted` gets one with
 /// `cause: "crash"`, so the stop is visible in the log; it is never continued. `active`
-/// runs (a live pid in `.lock`) are left alone. Every other run's `message.md` mirror is
-/// rewritten if it disagrees with `events.jsonl` (docs/reference/messages.md, Source of truth). Runs with
-/// no events yet (never claimed past the folder), or of a machine that no longer exists,
-/// are skipped: there is no state to record or continue. So are finished runs, from their
+/// runs (a process holds `.lock`) are left alone. Every other run's `message.md` mirror is
+/// rewritten if it disagrees with `events.jsonl` (docs/reference/messages.md, Source of truth). A
+/// run a crash stopped before its first event is one that crashed in its first state. Runs of
+/// a machine that no longer exists are skipped: there is no state to record or continue. So are finished runs, from their
 /// last line alone, and runs `owns` is false for: those of machines this process does not
 /// run, which it leaves untouched.
+///
+/// One run never stops the others: a run that cannot be read gets an attention file
+/// (`attention::record_unreadable`) and is skipped.
 ///
 /// It also reconciles `.decree/open/` (docs/reference/messages.md, Open runs) with `runs/`,
 /// for every run whatever `owns` says, since the index is the project's: each unfinished
@@ -46,53 +63,130 @@ pub fn recover(ctx: &Context, owns: impl Fn(&str) -> bool) -> Result<Recovery, I
     let decree_dir = ctx.project_root.join(DECREE_DIR);
     let mut found = Recovery::default();
     for id in run_ids(&runs).map_err(io_err(&runs))? {
-        if ctx.run_finished(&id)?.is_some() && open::drop_finished(ctx, &id)? {
+        // A log whose last line cannot be read is not finished; `recover_one` says why.
+        if matches!(ctx.run_finished(&id), Ok(Some(_))) && open::drop_finished(ctx, &id)? {
             continue;
         }
         open::record(&decree_dir, &id)?;
         if !owns(&id) {
             continue;
         }
-        let run_dir = runs.join(&id);
-        let events = ctx.events(&id)?;
-        let Some(machine) = ctx.run_machine(&events) else {
-            continue;
-        };
-        let lock = lock_state(&run_dir).map_err(io_err(&run_dir.join(LOCK_FILE)))?;
-        if matches!(lock, LockState::Live(_)) {
-            continue;
-        }
-        repair_mirror(&run_dir, &events)?;
-        let last_interrupted = events.last().is_some_and(|e| is_type(e, "interrupted"));
-        match ctx.status(machine, &events, false) {
-            RunStatus::Interrupted if !last_interrupted => {
-                let state = current_state(&events).unwrap_or_default().to_string();
-                let path = run_dir.join(EVENTS_FILE);
-                let trigger = first_text(&events, "trigger").unwrap_or_default();
-                let mut log =
-                    EventLog::open(&run_dir, &id, &machine.id, trigger).map_err(io_err(&path))?;
-                let mut fields = json!({ "state": state, "cause": "crash" });
-                // A `.running` the crash left behind names the script (docs/reference/scripts.md).
-                let running_path = run_dir.join(RUNNING_FILE);
-                if let Some(running) = Running::read(&run_dir).map_err(io_err(&running_path))? {
-                    fields["script"] = json!(running.script);
-                }
-                log.append("interrupted", fields).map_err(io_err(&path))?;
-                Running::remove(&run_dir).map_err(io_err(&running_path))?;
-                crate::attention::record(ctx, &id)?;
-                found.crashed.push((id, state));
+        match recover_one(ctx, &id) {
+            Ok(Recovered::Crashed(state)) => found.crashed.push((id, state)),
+            Ok(Recovered::Pending) => found.pending.push(id),
+            Ok(Recovered::Left) => {}
+            Err(e) => {
+                let why = e.to_string();
+                crate::attention::record_unreadable(ctx, &id, &why)?;
+                found.unreadable.push((id, why));
             }
-            RunStatus::Pending => found.pending.push(id),
-            _ => {}
         }
     }
     open::drop_gone(&decree_dir)?;
     Ok(found)
 }
 
+/// `recover`'s work on one unfinished run.
+fn recover_one(ctx: &Context, id: &str) -> Result<Recovered, InterpreterError> {
+    let run_dir = ctx.runs_dir().join(id);
+    let lock_path = run_dir.join(LOCK_FILE);
+    let crashed = |events: &[Event], status: RunStatus| {
+        status == RunStatus::Interrupted
+            && !events.last().is_some_and(|e| is_type(e, "interrupted"))
+    };
+    let mut events = ctx.events(id)?;
+    if events.is_empty() && record_claim(ctx, id)? {
+        events = ctx.events(id)?;
+    }
+    let Some(machine) = ctx.run_machine(&events) else {
+        return Ok(Recovered::Left);
+    };
+    let lock = lock_state(&run_dir).map_err(io_err(&lock_path))?;
+    if matches!(lock, LockState::Live(_)) {
+        return Ok(Recovered::Left);
+    }
+    repair_mirror(&run_dir, &events)?;
+    match ctx.status(machine, &events, false) {
+        RunStatus::Pending => return Ok(Recovered::Pending),
+        status if !crashed(&events, status) => return Ok(Recovered::Left),
+        _ => {}
+    }
+    // Under its lock, and read again: another process may have stepped it since.
+    let Some(_lock) = RunLock::acquire(&run_dir).map_err(io_err(&lock_path))? else {
+        return Ok(Recovered::Left);
+    };
+    let events = ctx.events(id)?;
+    if !crashed(&events, ctx.status(machine, &events, false)) {
+        return Ok(Recovered::Left);
+    }
+    let state = current_state(&events).unwrap_or_default().to_string();
+    let path = run_dir.join(EVENTS_FILE);
+    let trigger = first_text(&events, "trigger").unwrap_or_default();
+    let mut log = EventLog::open(&run_dir, id, &machine.id, trigger).map_err(io_err(&path))?;
+    let mut fields = json!({ "state": state, "cause": "crash" });
+    // A `.running` the crash left behind names the script (docs/reference/scripts.md).
+    let running_path = run_dir.join(RUNNING_FILE);
+    if let Some(running) = Running::read(&run_dir).map_err(io_err(&running_path))? {
+        fields["script"] = json!(running.script);
+    }
+    log.append("interrupted", fields).map_err(io_err(&path))?;
+    Running::remove(&run_dir).map_err(io_err(&running_path))?;
+    crate::attention::record(ctx, id)?;
+    Ok(Recovered::Crashed(state))
+}
+
+/// Write the claim event of run `id`, which has a message but no event: a crash stopped it
+/// after it was claimed, or made as a child run, and before anything of it ran. Returns
+/// whether it did: not for one a process holds, nor one whose message names no loaded machine.
+fn record_claim(ctx: &Context, id: &str) -> Result<bool, InterpreterError> {
+    let run_dir = ctx.runs_dir().join(id);
+    let Ok(message) = Message::read(&run_dir.join(MESSAGE_FILE)) else {
+        return Ok(false);
+    };
+    let Some(machine) = message.machine().and_then(|m| ctx.machines.get(m)) else {
+        return Ok(false);
+    };
+    let lock_path = run_dir.join(LOCK_FILE);
+    let Some(_lock) = RunLock::acquire(&run_dir).map_err(io_err(&lock_path))? else {
+        return Ok(false);
+    };
+    // Under its lock, and read again: another process may have started it since.
+    if !ctx.events(id)?.is_empty() {
+        return Ok(true);
+    }
+    let file = message.text(ARRIVED_AS).map(String::from);
+    let child = message.text("trigger") == Some("invoke");
+    let file = file.or_else(|| (!child).then(|| format!("{id}.md")));
+    claim_unstarted(&run_dir, id, machine, &message, file.as_deref())?;
+    Ok(true)
+}
+
+/// Record run `id`, its lock held by the caller, as claimed into `machine`'s first state,
+/// though nothing of it ran: so its end, a crash or `decree cancel`, has a state, and `decree
+/// retry` one to continue in.
+pub fn claim_unstarted(
+    run_dir: &Path,
+    id: &str,
+    machine: &LoadedMachine,
+    message: &Message,
+    file: Option<&str>,
+) -> Result<(), InterpreterError> {
+    let Some(first) = machine.start() else {
+        return Ok(());
+    };
+    let first = machine.nodes[first].id.as_str();
+    let path = run_dir.join(EVENTS_FILE);
+    let trigger = message.text("trigger").unwrap_or("inbox");
+    let mut log = EventLog::open(run_dir, id, &machine.id, trigger).map_err(io_err(&path))?;
+    let fields = crate::interpreter::claimed(first, file);
+    log.append("transition", fields).map_err(io_err(&path))?;
+    mirror_state(&run_dir.join(MESSAGE_FILE), first)
+}
+
 /// Rewrite the `state` mirror in `run_dir`'s `message.md` if it disagrees with the run's
 /// state, the `to` of the last `transition` event (docs/reference/messages.md, Source of truth). A message
-/// whose frontmatter does not parse is left unchanged, as Lifecycle step 3 leaves it.
+/// whose frontmatter does not parse is left unchanged, as Lifecycle step 3 leaves it, and one
+/// that is gone (deleted, or lost with the power) has no mirror to repair.
 /// Returns whether it was rewritten.
 pub fn repair_mirror(run_dir: &Path, events: &[Event]) -> Result<bool, InterpreterError> {
     let Some(state) = current_state(events) else {
@@ -102,6 +196,9 @@ pub fn repair_mirror(run_dir: &Path, events: &[Event]) -> Result<bool, Interpret
     let mut message = match Message::read(&path) {
         Ok(message) => message,
         Err(MessageError::Parse { .. }) => return Ok(false),
+        Err(MessageError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false)
+        }
         Err(e) => return Err(e.into()),
     };
     if message.text("state") == Some(state) {
@@ -135,7 +232,7 @@ impl RunStatus {
 }
 
 /// A run's status, derived from its events in the docs/reference/messages.md order. `lock_alive` is whether
-/// the run's `.lock` holds a live pid.
+/// a process holds the run's `.lock`.
 /// Only a root-level final state finishes a run: a nested one is passed through at once.
 pub fn run_status(m: &LoadedMachine, events: &[Event], lock_alive: bool) -> RunStatus {
     let in_final = current_state(events)

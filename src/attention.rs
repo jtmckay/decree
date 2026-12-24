@@ -1,6 +1,6 @@
 //! `.decree/attention/` (docs/reference/cli.md, Attention): one markdown file per run that
 //! needs a person. decree writes `<id>.md` when run
-//! `<id>` becomes `failed`, `interrupted` or `waiting` in a `reply` state; it deletes the file
+//! `<id>` becomes `failed`, `interrupted` or `waiting` in a `reply` state, or cannot be read; it deletes the file
 //! when the run becomes `active` or `pending`, finishes in another state, or is pruned. It does so as the
 //! status changes, never by rescanning, so a file a person deleted stays deleted.
 //!
@@ -45,13 +45,17 @@ const PAUSE_KEYS: [&str; 3] = ["kind", "since", "holds"];
 
 /// The frontmatter keys of a run's attention file, in the order decree writes them
 /// (`schema/v1/attention.schema.json`). All are required but `machine`, which is absent for
-/// a run with no machine of its own (`machine_of`).
+/// a run with no machine of its own (`machine_of`), and `state`, absent for one whose log
+/// cannot be read (`UNREADABLE`).
 const KEYS: [&str; 8] = [
     "kind", "run", "machine", "message", "status", "state", "since", "holds",
 ];
 
 /// The `status` values of a run's attention file.
-const STATUSES: [&str; 3] = ["failed", "interrupted", "waiting"];
+const STATUSES: [&str; 4] = ["failed", "interrupted", "waiting", UNREADABLE];
+
+/// The `status` of a run whose `events.jsonl` decree cannot read: it has no state to name.
+const UNREADABLE: &str = "unreadable";
 
 /// `.decree/attention/`.
 pub fn dir(project_root: &Path) -> PathBuf {
@@ -162,12 +166,15 @@ impl Entry {
                     .get("machine")
                     .and_then(Value::as_str)
                     .map_or(String::new(), |m| format!(" ({m})"));
+                let state = fm
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .map_or(String::new(), |s| format!(" in `{s}`"));
                 format!(
-                    "{}: {holds}run {}{machine} {} in `{}` since {}",
+                    "{}: {holds}run {}{machine} {}{state} since {}",
                     self.path(),
                     get("run"),
                     get("status"),
-                    get("state"),
                     get("since"),
                 )
             }
@@ -227,7 +234,7 @@ pub fn parse(text: &str) -> Result<Map<String, Value>, String> {
 
 /// Check `value` against `attention.schema.json`: a run's file, an object with the keys in
 /// `KEYS` (`machine` may be absent: a run with no machine of its own, such as a rejected
-/// reply to an unknown run), or the file `decree pause` writes, with exactly those in
+/// reply to an unknown run; so may `state`, of an `unreadable` run only), or the file `decree pause` writes, with exactly those in
 /// `PAUSE_KEYS`; each key of its type.
 pub fn validate(value: &Value) -> Result<(), String> {
     let Value::Object(map) = value else {
@@ -241,17 +248,18 @@ pub fn validate(value: &Value) -> Result<(), String> {
     if let Some(key) = map.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(format!("unknown key `{key}`"));
     }
-    if let Some(key) = keys
-        .iter()
-        .find(|&&k| !map.contains_key(k) && k != "machine")
-    {
+    let optional = |key: &str| {
+        key == "machine"
+            || (key == "state" && map.get("status").and_then(Value::as_str) == Some(UNREADABLE))
+    };
+    if let Some(key) = keys.iter().find(|&&k| !map.contains_key(k) && !optional(k)) {
         return Err(format!("missing `{key}`"));
     }
     if kind != Some(KIND_PAUSE) {
         for key in ["run", "machine", "message", "state"] {
             match map.get(key) {
                 Some(Value::String(s)) if !s.is_empty() => {}
-                None if key == "machine" => {}
+                None if optional(key) => {}
                 _ => return Err(format!("`{key}` is not a non-empty string")),
             }
         }
@@ -511,7 +519,10 @@ pub fn record(ctx: &Context, id: &str) -> Result<(), InterpreterError> {
         if !seen.insert(id.clone()) || !ctx.runs_dir().join(&id).is_dir() {
             break;
         }
-        if first || ctx.run_finished(&id)?.is_none() {
+        if first {
+            record_one(ctx, &id)?;
+        } else if ctx.events(&id).is_ok() && ctx.run_finished(&id)?.is_none() {
+            // One above it that cannot be read has its own file (`record_unreadable`).
             record_one(ctx, &id)?;
         }
         let message = ctx.runs_dir().join(&id).join(MESSAGE_FILE);
@@ -605,10 +616,68 @@ fn record_one(ctx: &Context, id: &str) -> Result<(), InterpreterError> {
         return Ok(());
     }
     let text = render(ctx, id, &events, message.as_ref(), &need, held)?;
+    write(ctx, &path, &text)
+}
+
+/// Write the attention file of run `id`, which decree cannot read, for `why`: nothing steps it
+/// until a person repairs or deletes it, and the other runs go on. It holds nothing.
+pub fn record_unreadable(ctx: &Context, id: &str, why: &str) -> Result<(), InterpreterError> {
+    let path = dir(&ctx.project_root).join(format!("{id}.md"));
+    if !ours(&path, id) {
+        return Ok(());
+    }
+    let machine = Message::read(&ctx.runs_dir().join(id).join(MESSAGE_FILE))
+        .ok()
+        .and_then(|m| m.machine().map(String::from))
+        .filter(|m| !m.is_empty());
+    let since = crate::events::timestamp(chrono::Utc::now());
+    let yaml = frontmatter(id, machine.as_deref(), UNREADABLE, None, &since, false);
+    let who = machine.map_or(String::new(), |m| format!(" (machine `{m}`)"));
+    let text = format!(
+        "---\n{yaml}---\n# Run {id}\n\n\
+         decree cannot read run `{id}`{who}, found at {since}:\n\n    {why}\n\n\
+         It does not run, and every other run goes on. In `.decree/runs/{id}/events.jsonl` \
+         each line is one event, a JSON object: delete the line named above, then continue \
+         the run with:\n\n    decree retry {id}\n\n\
+         To drop the run instead, delete `.decree/runs/{id}/` and this file.\n"
+    );
+    write(ctx, &path, &text)
+}
+
+/// Write the attention file at `path`, making `.decree/attention/` if it is missing.
+fn write(ctx: &Context, path: &Path, text: &str) -> Result<(), InterpreterError> {
     let dir = dir(&ctx.project_root);
     fs::create_dir_all(&dir).map_err(io_err(&dir))?;
-    write_replace(&path, text.as_bytes())
+    write_replace(path, text.as_bytes())
         .map_err(|(path, source)| InterpreterError::Io { path, source })
+}
+
+/// The YAML frontmatter of a run's attention file, its `KEYS` in order.
+fn frontmatter(
+    id: &str,
+    machine: Option<&str>,
+    status: &str,
+    state: Option<&str>,
+    since: &str,
+    holds: bool,
+) -> String {
+    let mut frontmatter = serde_norway::Mapping::new();
+    for (key, value) in KEYS.into_iter().zip([
+        Some(KIND_RUN.into()),
+        Some(id.into()),
+        machine.map(Into::into),
+        Some("inbox".into()),
+        Some(status.into()),
+        state.map(Into::into),
+        Some(since.into()),
+        Some(serde_norway::Value::Bool(holds)),
+    ]) {
+        if let Some(value) = value {
+            frontmatter.insert(key.into(), value);
+        }
+    }
+    // A `Mapping` of strings and a bool always serializes.
+    serde_norway::to_string(&frontmatter).unwrap_or_default()
 }
 
 /// The attention file of run `id`, which needs `need`.
@@ -644,28 +713,11 @@ fn render(
         Need::Interrupted => "interrupted",
         Need::Reply => "waiting",
     };
-    let message_name = "inbox".to_string();
-    let mut frontmatter = serde_norway::Mapping::new();
-    for (key, value) in KEYS.into_iter().zip([
-        Some(KIND_RUN.into()),
-        Some(id.into()),
-        machine.as_deref().map(Into::into),
-        Some(message_name.into()),
-        Some(status.into()),
-        Some(state.as_str().into()),
-        Some(since.as_str().into()),
-        Some(serde_norway::Value::Bool(held)),
-    ]) {
-        if let Some(value) = value {
-            frontmatter.insert(key.into(), value);
-        }
-    }
     let who = match &machine {
         Some(machine) => format!("Run `{id}` (machine `{machine}`)"),
         None => format!("Run `{id}`"),
     };
-    // A `Mapping` of strings and a bool always serializes.
-    let yaml = serde_norway::to_string(&frontmatter).unwrap_or_default();
+    let yaml = frontmatter(id, machine.as_deref(), status, Some(&state), &since, held);
 
     let heading = message
         .and_then(|m| {

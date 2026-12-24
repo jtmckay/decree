@@ -999,17 +999,18 @@ fn protocol_errors_get_the_spec_codes_and_the_connection_stays_usable() {
     client.refused("retry", json!({ "id": "nope" }), -32602);
 }
 
-/// AC: a second daemon in the project prints that the socket is served by another and
-/// polls; a daemon started after a crash left a stale socket file binds it.
+/// AC: a second daemon in the project, for other machines, prints that the socket is served
+/// by another and polls; a daemon started after a crash left a stale socket file binds it.
 #[test]
 fn one_daemon_owns_the_socket_and_a_stale_one_is_replaced() {
     let p = Project::new(5);
-    let first = p.daemon(&["--interval", "1h"]);
+    p.machine("busy", BUSY, BUSY_WORK);
+    let first = p.daemon(&["--interval", "1h", "--machine", "gate"]);
     assert_eq!(
         first.head[1],
         "decree daemon: listening on .decree/daemon.sock"
     );
-    let mut second = p.daemon(&["--interval", "1h"]);
+    let mut second = p.daemon(&["--interval", "1h", "--machine", "busy"]);
     assert_eq!(
         second.head[1],
         "decree daemon: .decree/daemon.sock is served by another daemon; this one polls"
@@ -1065,13 +1066,14 @@ fn peer_pid(_stream: &UnixStream) -> Option<u32> {
 #[test]
 fn two_daemons_started_together_after_a_crash_leave_one_live_socket() {
     let p = Project::new(5);
+    p.machine("busy", BUSY, BUSY_WORK);
     let listening = "decree daemon: listening on .decree/daemon.sock";
     let served = "decree daemon: .decree/daemon.sock is served by another daemon; this one polls";
     for round in 0..5 {
         // A crash leaves the file, which refuses connections.
         drop(std::os::unix::net::UnixListener::bind(p.socket()).unwrap());
-        let mut a = p.spawn_daemon(&["--interval", "1h"]);
-        let mut b = p.spawn_daemon(&["--interval", "1h"]);
+        let mut a = p.spawn_daemon(&["--interval", "1h", "--machine", "gate"]);
+        let mut b = p.spawn_daemon(&["--interval", "1h", "--machine", "busy"]);
         a.read_head();
         b.read_head();
         let (owner, mut other) = match (a.head[1].as_str(), b.head[1].as_str()) {
@@ -1102,6 +1104,50 @@ fn two_daemons_started_together_after_a_crash_leave_one_live_socket() {
     }
 }
 
+/// Two daemons for the same machines, started at the same moment: one runs, and the other is
+/// refused, whichever comes second.
+#[test]
+fn two_daemons_for_the_same_machines_started_together_leave_one() {
+    let p = Project::new(5);
+    for round in 0..5 {
+        let mut a = p.spawn_daemon(&["--interval", "1h"]);
+        let mut b = p.spawn_daemon(&["--interval", "1h"]);
+        let mut codes = Vec::new();
+        assert!(
+            within(Duration::from_secs(20), || {
+                codes = [&mut a, &mut b]
+                    .iter_mut()
+                    .filter_map(|d| d.child.try_wait().unwrap())
+                    .map(|s| s.code())
+                    .collect();
+                !codes.is_empty()
+            }),
+            "round {round}: neither was refused"
+        );
+        assert_eq!(codes, [Some(75)], "round {round}");
+    }
+}
+
+/// A daemon that found the socket served by another serves it once that one ends, without a
+/// restart.
+#[test]
+fn the_socket_passes_to_the_daemon_left_running() {
+    let p = Project::new(5);
+    p.machine("busy", BUSY, BUSY_WORK);
+    let mut first = p.daemon(&["--interval", "1h", "--machine", "gate"]);
+    let second = p.daemon(&["--interval", "1s", "--machine", "busy"]);
+    assert!(
+        second.head[1].ends_with("this one polls"),
+        "{:?}",
+        second.head
+    );
+    first.stop();
+    let line = second.lines.recv_timeout(Duration::from_secs(20)).unwrap();
+    assert_eq!(line, "decree daemon: listening on .decree/daemon.sock");
+    let mut client = Client::connect(&p.socket());
+    assert_eq!(client.ok("wake", json!({})), json!({}));
+}
+
 /// Connecting is the power to write `inbox/`: the socket is never open to others, and the
 /// group may connect only when it may write `inbox/`.
 #[test]
@@ -1118,7 +1164,7 @@ fn the_socket_is_open_to_those_who_may_write_inbox() {
 }
 
 /// `daemon --once` listens while it works too, and removes the socket when it ends; one
-/// started beside a daemon says the socket is served by another.
+/// started beside a daemon, for other machines, says the socket is served by another.
 #[test]
 fn daemon_once_listens_and_steps_aside_for_a_daemon() {
     let p = Project::new(5);
@@ -1126,8 +1172,12 @@ fn daemon_once_listens_and_steps_aside_for_a_daemon() {
     assert!(out.status.success(), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
     assert!(!p.socket().exists());
-    let _daemon = p.daemon(&["--interval", "1h"]);
-    let out = p.cmd(&["daemon", "--once"]).output().unwrap();
+    p.machine("busy", BUSY, BUSY_WORK);
+    let _daemon = p.daemon(&["--interval", "1h", "--machine", "gate"]);
+    let out = p
+        .cmd(&["daemon", "--once", "--machine", "busy"])
+        .output()
+        .unwrap();
     assert!(out.status.success(), "{out:?}");
     assert!(
         String::from_utf8_lossy(&out.stderr)

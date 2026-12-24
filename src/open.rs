@@ -91,7 +91,8 @@ pub fn runs(ctx: &Context) -> Result<Vec<String>, InterpreterError> {
             release(&decree_dir, &id)?;
             continue;
         }
-        if ctx.run_finished(&id)?.is_some() && drop_finished(ctx, &id)? {
+        // A run whose log cannot be read is open: whoever reads the rest of it says why.
+        if matches!(ctx.run_finished(&id), Ok(Some(_))) && drop_finished(ctx, &id)? {
             continue;
         }
         open.push(id);

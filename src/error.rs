@@ -6,7 +6,8 @@ use crate::layout::DECREE_DIR;
 pub const EXIT_SUCCESS: i32 = 0;
 const EXIT_FAILURE: i32 = 1;
 const EXIT_USAGE: i32 = 2;
-/// sysexits.h `EX_TEMPFAIL`: a machine's queue is full; try again later (docs/reference/cli.md).
+/// sysexits.h `EX_TEMPFAIL`: a machine's queue is full, or another daemon runs these machines;
+/// try again later (docs/reference/cli.md).
 pub const EXIT_TEMPFAIL: i32 = 75;
 /// SIGINT or SIGTERM stopped the run (docs/reference/cli.md).
 const EXIT_INTERRUPTED: i32 = 130;
@@ -49,6 +50,20 @@ pub enum DecreeError {
         bound: usize,
     },
 
+    /// A daemon start whose machines a running daemon already runs (`crate::daemons`): nothing
+    /// was done (exit 75, `EX_TEMPFAIL`). Programs that start one match the text's first words.
+    #[error(
+        "another daemon owns this project: {}it runs {theirs}, and this one would run {ours}. \
+         Stop it, or give each its own machines with --machine (docs/reference/cli.md, Several \
+         processes)",
+        .pid.map_or(String::new(), |pid| format!("pid {pid}; "))
+    )]
+    DaemonRunning {
+        pid: Option<u64>,
+        theirs: String,
+        ours: String,
+    },
+
     /// A command line that cannot run, as clap's own usage errors (exit 2).
     #[error("{0}")]
     Usage(String),
@@ -63,7 +78,7 @@ impl DecreeError {
         match self {
             DecreeError::AlreadyInitialized | DecreeError::Usage(_) => EXIT_USAGE,
             DecreeError::Interrupted => EXIT_INTERRUPTED,
-            DecreeError::QueueFull { .. } => EXIT_TEMPFAIL,
+            DecreeError::QueueFull { .. } | DecreeError::DaemonRunning { .. } => EXIT_TEMPFAIL,
             _ => EXIT_FAILURE,
         }
     }

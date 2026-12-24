@@ -302,23 +302,11 @@ impl<'a> Interpreter<'a> {
 
     fn claim_and_run(&mut self) -> Result<Outcome, InterpreterError> {
         let m = self.machine;
-        let initial = m.root().initial.as_deref().unwrap_or_default();
-        let s = m
-            .find(initial)
-            .filter(|&i| m.nodes[i].parent == Some(0))
-            .and_then(|i| m.enter(i))
-            .ok_or_else(|| self.invalid(format!("initial `{initial}` is not a root state")))?;
-        let mut fields = json!({
-            "from": null,
-            "event": "claimed",
-            "to": m.nodes[s].id,
-            "source": "claim",
-            "exit_code": null,
-        });
-        // A child run was never a file in the inbox, so it has none.
-        if let Some(file) = &self.file {
-            fields["file"] = json!(file);
-        }
+        let s = m.start().ok_or_else(|| {
+            let initial = m.root().initial.as_deref().unwrap_or_default();
+            self.invalid(format!("initial `{initial}` is not a root state"))
+        })?;
+        let fields = claimed(&m.nodes[s].id, self.file.as_deref());
         self.entered_seq = self.append("transition", fields)?;
         self.current = s;
         self.mirror(s)?;
@@ -854,6 +842,22 @@ fn path_below(m: &LoadedMachine, domain: usize, t: usize) -> Vec<usize> {
     let mut path: Vec<usize> = m.chain(t).take_while(|&n| n != domain).collect();
     path.reverse();
     path
+}
+
+/// The fields of a run's first event, its claim into `state`: `file` is the inbox file it
+/// came from; a child run was never one, so it has none.
+pub(crate) fn claimed(state: &str, file: Option<&str>) -> serde_json::Value {
+    let mut fields = json!({
+        "from": null,
+        "event": "claimed",
+        "to": state,
+        "source": "claim",
+        "exit_code": null,
+    });
+    if let Some(file) = file {
+        fields["file"] = json!(file);
+    }
+    fields
 }
 
 /// Write `.<name>.tmp` in the same directory, then rename it over `path`.
