@@ -4,6 +4,7 @@
 //! message.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -19,6 +20,9 @@ use crate::message::{
 };
 use crate::open;
 use crate::runtime::{Running, RUNNING_FILE};
+
+/// How long `lock_settled` waits for a run whose log says it ended or waits.
+const SETTLE: Duration = Duration::from_secs(1);
 
 /// What `recover` found (docs/reference/messages.md, Run status).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -332,6 +336,28 @@ impl Context {
             None => RunStatus::Interrupted,
         };
         Ok((status, events))
+    }
+
+    /// The lock of run `run_id`, for a command that acts on a run no process is stepping, or
+    /// `None` while one is. A run's last event is in its log a moment before its process lets
+    /// go of the lock, so whoever reads `run_finished` or `waiting` and acts on it at once
+    /// would find the run `active`: such a run is given up to a second to be let go.
+    pub fn lock_settled(&self, run_id: &str) -> Result<Option<RunLock>, InterpreterError> {
+        let run_dir = self.runs_dir().join(run_id);
+        let lock_path = run_dir.join(LOCK_FILE);
+        let give_up = Instant::now() + SETTLE;
+        loop {
+            if let Some(lock) = RunLock::acquire(&run_dir).map_err(io_err(&lock_path))? {
+                return Ok(Some(lock));
+            }
+            let last = last_event(&run_dir).map_err(io_err(&run_dir.join(EVENTS_FILE)))?;
+            let settled =
+                last.is_some_and(|e| is_type(&e, "run_finished") || is_type(&e, "waiting"));
+            if !settled || Instant::now() >= give_up {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Run `run_id`'s last event if it is `run_finished`: the run is finished, and nothing

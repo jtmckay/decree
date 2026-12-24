@@ -561,3 +561,26 @@ fn finished_run_retried_continues_after_run_finished() {
         ["root_entry", "work_entry", "work", "work_exit", "root_exit"]
     );
 }
+
+/// `run_finished` is in the log a moment before the run's process drops its lock: whoever reads
+/// it and retries at once is not refused.
+#[test]
+fn a_finished_run_whose_lock_is_about_to_drop_is_retried() {
+    let p = Project::new();
+    finished_run(&p);
+    let id = "20260101T000000.000000Z-000000";
+    let holder = common::hold_lock(&p.run_dir(id).join(".lock"), "1 0");
+    let letting_go = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(200));
+        drop(holder);
+    });
+    decree(&p, &["retry", id, "--state", "work"])
+        .assert()
+        .success();
+    letting_go.join().unwrap();
+
+    // Held for good, it is active.
+    let _holder = common::hold_lock(&p.run_dir(id).join(".lock"), "1 0");
+    let out = decree(&p, &["retry", id]).assert().failure();
+    assert!(stderr(out.get_output()).contains("is active"));
+}

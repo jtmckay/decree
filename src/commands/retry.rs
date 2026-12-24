@@ -99,7 +99,7 @@ pub(crate) fn retry(
     }
     // Hold the lock while writing, so no process steps the run meanwhile; a daemon sees it
     // `active` until the lock drops, then `pending`.
-    let Some(_lock) = RunLock::acquire(&run_dir)? else {
+    let Some(_lock) = ctx.lock_settled(id)? else {
         return Err(refuse(id, RunStatus::Active));
     };
     let events = ctx.events(id)?;
@@ -228,8 +228,7 @@ fn redrives(ctx: &Context, id: &str) -> Result<Vec<(RunLock, Redrive)>, DecreeEr
         if !seen.insert(parent.clone()) || !ended_because(ctx, &parent, &child)? {
             break;
         }
-        let run_dir = ctx.runs_dir().join(&parent);
-        let Some(lock) = RunLock::acquire(&run_dir)? else {
+        let Some(lock) = ctx.lock_settled(&parent)? else {
             return Err(DecreeError::Other(format!(
                 "run {parent}, which ended because of run {child}, is active; retry {id} \
                  once it is not"

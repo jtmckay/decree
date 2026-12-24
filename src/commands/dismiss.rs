@@ -24,7 +24,7 @@ use crate::events::{cancelled, text, timestamp};
 use crate::interpreter::{io_err, Context};
 use crate::layout::DISMISSED_FILE;
 use crate::machine::FAILED;
-use crate::message::{is_valid_id, run_ids, write_replace, RunLock};
+use crate::message::{is_valid_id, run_ids, write_replace};
 
 /// Run `decree dismiss`: the runs `ids`, or with none every failed run, of `machines` when any
 /// is named. Every run named is checked before the first is dismissed.
@@ -142,7 +142,7 @@ fn failed_runs(
 /// there first. Returns whether this call did.
 fn dismiss_one(ctx: &Context, id: &str, at: &str, note: Option<&str>) -> Result<bool, DecreeError> {
     let run_dir = ctx.runs_dir().join(id);
-    let Some(_lock) = RunLock::acquire(&run_dir)? else {
+    let Some(_lock) = ctx.lock_settled(id)? else {
         return Err(DecreeError::Other(format!(
             "run {id} is active: something retried it"
         )));

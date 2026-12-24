@@ -27,7 +27,7 @@ use crate::interpreter::recover::{claim_unstarted, mirror_state, RunStatus};
 use crate::interpreter::{io_err, Context};
 use crate::layout::{DECREE_DIR, HOLD_FILE, INBOX_DIR, MESSAGE_FILE};
 use crate::machine::FAILED;
-use crate::message::{self, is_valid_id, Message, RunLock};
+use crate::message::{self, is_valid_id, Message};
 use crate::reply;
 
 /// Run `decree cancel`: lock run `id` and each unfinished child run below it, check that none
@@ -62,7 +62,7 @@ pub fn run(
     // child has just finished, while they are cancelled.
     let mut locks = Vec::new();
     for run in &tree {
-        match RunLock::acquire(&runs_dir.join(run))? {
+        match ctx.lock_settled(run)? {
             Some(lock) => locks.push(lock),
             None => {
                 return Err(DecreeError::Other(format!(

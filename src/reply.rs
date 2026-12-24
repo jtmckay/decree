@@ -241,7 +241,7 @@ pub fn deliver(
         return Ok(Delivery::Rejected(format!("`to` {to} names no run")));
     };
     let run_dir = runs_dir.join(run_id);
-    let Some(_lock) = RunLock::acquire(&run_dir).map_err(io_err(&run_dir.join(LOCK_FILE)))? else {
+    let Some(_lock) = ctx.lock_settled(run_id)? else {
         return Ok(Delivery::Rejected(format!(
             "run {run_id} is not waiting: it is active"
         )));
@@ -403,7 +403,7 @@ fn past_deadline(last: Option<&Event>, now: DateTime<Utc>) -> bool {
 }
 
 /// The `timeout_at` of a `waiting` event.
-fn deadline(waiting: &Event) -> Option<DateTime<Utc>> {
+pub(crate) fn deadline(waiting: &Event) -> Option<DateTime<Utc>> {
     text(waiting, "timeout_at")
         .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.with_timezone(&Utc))
