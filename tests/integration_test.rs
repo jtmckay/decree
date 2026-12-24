@@ -137,6 +137,16 @@ fn test_init_stdin_closed_asks_nothing() {
     let all = format!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
     assert!(!all.contains('?'), "init asked something: {all}");
     assert!(!all.contains("[y/N]") && !all.contains("[Y/n]"));
+    // No AI CLI is no trouble: it picks none for the user, and points nowhere to get one.
+    assert!(
+        stdout.contains("No AI CLI found, and none is needed"),
+        "{stdout}"
+    );
+    assert!(
+        !all.contains("https://") && !all.contains("AI backend"),
+        "{all}"
+    );
+    assert!(!dir.path().join(".claude").exists());
 
     let decree = dir.path().join(".decree");
     assert_eq!(fs::read_dir(decree.join("plugins")).unwrap().count(), 4);

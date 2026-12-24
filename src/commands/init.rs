@@ -60,16 +60,12 @@ fn backend_entry(ai: AiBackend) -> Backend {
 }
 
 /// The backend `--ai` names; without it, the first in detection order for which
-/// `found` holds, else opencode.
-fn select_backend(ai: Option<AiBackend>, found: impl Fn(&str) -> bool) -> Backend {
-    if let Some(ai) = ai {
-        return backend_entry(ai);
+/// `found` holds, if any.
+fn select_backend(ai: Option<AiBackend>, found: impl Fn(&str) -> bool) -> Option<Backend> {
+    match ai {
+        Some(ai) => Some(backend_entry(ai)),
+        None => AI_BACKENDS.iter().copied().find(|b| found(b.name)),
     }
-    AI_BACKENDS
-        .iter()
-        .copied()
-        .find(|b| found(b.name))
-        .unwrap_or(OPENCODE)
 }
 
 /// Create a default permissions file for the selected AI backend.
@@ -126,19 +122,25 @@ pub fn run(ai: Option<AiBackend>, permissions: bool) -> Result<(), DecreeError> 
     }
 
     let backend = select_backend(ai, command_exists);
-    let ai_name = backend.name;
-    if ai.is_none() && !command_exists(ai_name) {
-        println!("No AI backend detected (opencode, claude, copilot); defaulting to opencode.");
-        println!("Visit https://opencode.ai/ to install opencode, or pass --ai.");
+    match backend {
+        Some(b) => println!("AI backend: {}", b.name),
+        None => println!(
+            "No AI CLI found, and none is needed: only a step that asks a model uses one. To add \
+             one later, put claude, opencode or copilot on PATH, or set AI_CLI in .decree/.env."
+        ),
     }
-    println!("AI backend: {ai_name}");
 
     if permissions {
-        create_permissions_file(ai_name)?;
+        match backend {
+            Some(b) => create_permissions_file(b.name)?,
+            None => println!("Note: --permissions set up nothing: name the AI CLI with --ai."),
+        }
     }
 
-    write_layout(decree_dir, ai.map(|_| backend))?;
-    write_skill(Path::new("."), backend)?;
+    write_layout(decree_dir, ai.and(backend))?;
+    if let Some(backend) = backend {
+        write_skill(Path::new("."), backend)?;
+    }
     add_defaults(decree_dir)?;
     // Installing writes the schemas, as `decree install` does.
     crate::commands::schema::write(Path::new("."))?;
@@ -146,6 +148,9 @@ pub fn run(ai: Option<AiBackend>, permissions: bool) -> Result<(), DecreeError> 
     graph::write(Path::new("."))?;
 
     println!("Decree initialized successfully.");
+    println!(
+        "Start with a machine of your own: `decree new hello`, then `decree run hello \"hi\"`."
+    );
     println!();
     plugin::print_available(decree_dir)?;
     println!("Delete a file in .decree/plugins/ to drop that plugin, then run `decree install`. Official plugins (decree_*) are never edited: a plugin of your own that extends one holds your changes. Add an official plugin with `decree install <name>`, such as `decree install decree_develop`.");
@@ -231,29 +236,29 @@ mod tests {
         backend_entry(AiBackend::Claude)
     }
 
-    fn opencode() -> Backend {
-        backend_entry(AiBackend::Opencode)
-    }
-
     #[test]
     fn test_select_backend_flag_wins_over_detection() {
-        assert_eq!(select_backend(Some(AiBackend::Claude), |_| true), claude());
         assert_eq!(
-            select_backend(Some(AiBackend::Copilot), |_| false).name,
-            "copilot"
+            select_backend(Some(AiBackend::Claude), |_| true),
+            Some(claude())
+        );
+        assert_eq!(
+            select_backend(Some(AiBackend::Copilot), |_| false).map(|b| b.name),
+            Some("copilot")
         );
     }
 
     #[test]
     fn test_select_backend_detects_in_path_order() {
-        assert_eq!(select_backend(None, |_| true).name, "opencode");
-        assert_eq!(select_backend(None, |c| c != "opencode").name, "claude");
-        assert_eq!(select_backend(None, |c| c == "copilot").name, "copilot");
+        let picked = |found: fn(&str) -> bool| select_backend(None, found).map(|b| b.name);
+        assert_eq!(picked(|_| true), Some("opencode"));
+        assert_eq!(picked(|c| c != "opencode"), Some("claude"));
+        assert_eq!(picked(|c| c == "copilot"), Some("copilot"));
     }
 
     #[test]
-    fn test_select_backend_defaults_to_opencode() {
-        assert_eq!(select_backend(None, |_| false), opencode());
+    fn test_select_backend_picks_none_when_none_is_found() {
+        assert_eq!(select_backend(None, |_| false), None);
     }
 
     #[test]
