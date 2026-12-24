@@ -90,7 +90,14 @@ fn the_test_job_runs_exactly_the_gate_commands() {
     let wf = workflow();
     let test = job(&wf, "test");
     assert_eq!(test["runs-on"].as_str(), Some("ubuntu-latest"));
-    assert_eq!(runs(test), gate, "the `test` job runs the gate's commands");
+    // But for the step that names the failures, and that CI goes on to the last test.
+    let commands: Vec<String> = steps(test)
+        .iter()
+        .filter(|s| s["if"].as_str() != Some("failure()"))
+        .filter_map(|s| s["run"].as_str())
+        .map(|run| run.replace(" --no-fail-fast", ""))
+        .collect();
+    assert_eq!(commands, gate, "the `test` job runs the gate's commands");
     assert_eq!(
         uses(test),
         [

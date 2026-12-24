@@ -21,7 +21,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # All of them, though one fails, with a copy of the output for the next step.
+      - run: cargo test --no-fail-fast
+        shell: bash -o pipefail -c "bash -e {0} 2>&1 | tee test.log"
+      # Each failure as an annotation, which anyone can read; a log needs a GitHub login.
+      - name: Name each failure
+        if: failure()
+        run: |
+          [ -f test.log ] || exit 0
+          grep -A12 -E "^thread '.*panicked at|^error" test.log | head -c 60000 |
+            awk 'BEGIN { RS = "\n--\n" } { gsub(/%/, "%25"); gsub(/\r/, ""); gsub(/\n/, "%0A"); print "::error::" substr($0, 1, 4000) }' |
+            head -n 10
 
   # `decree check --format sarif` on every decree project in the repository, uploaded to
   # code scanning (docs/reference/cli.md, Machine-readable output).
