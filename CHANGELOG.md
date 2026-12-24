@@ -4,6 +4,8 @@ All notable changes to decree are listed here. The format follows [Keep a Change
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-24
+
 **Upgrading:** stop every decree process of a project before installing this version. Run locks changed from a pid to a `flock`, so an older process and a newer one do not see each other's ([Several processes](docs/reference/cli.md#several-processes)). Then run `decree install` for the new `decree_lease` and `decree_prune`; the old `decree_prune` does not see the new locks.
 
 ### Added
@@ -263,7 +265,8 @@ The entries below are the changes made to the 0.5 contract since migration 70 (`
 - The documents and examples agree with decree 0.5 again, and `tests/docs_api_test.rs` keeps them so (migration 87): the reference's settings table names "Retries" instead of 0.4's `max_retries`; `docs/services.md`'s systemd example uses `use_comfy` and `use_ollama`, as `examples/tmux-services/` does; a claimed message gains `id` and `trigger`, not `parent` (README, `decree help`); `events.jsonl` puts `run_id` and `machine` on every line, but `state` only on events about a state (README, `examples/feature/` and `examples/observability/`, which also named a `router` event type that does not exist); `decree graph` takes no machine argument (`examples/feature/`, `graph.md`); a script names its event in `$DECREE_EVENT_FILE` rather than printing it (the `feature` machine's comment, the skill); the skill lists V1–V21 and warns about stale schemas too; `decree graph` and `decree tail` document their exit code 1; three error messages in `cli.md` and `graph.md` render as code again; `docs/routers.md`'s `local_model` fragment shows its options; and `runs.md` shows four recorded `events.jsonl` lines.
 - `develop`'s `verify` can fail: it asks the AI to end its reply with `VERDICT: pass` or `VERDICT: fail` and names that event, and a reply without one fails the attempt. It asked the AI to exit 1, but `claude -p` exits 0 whatever the model concludes, so `verify` always passed (migration 96).
 
-[Unreleased]: https://github.com/jtmckay/decree/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/jtmckay/decree/compare/v0.6.4...HEAD
+[0.6.4]: https://github.com/jtmckay/decree/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/jtmckay/decree/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/jtmckay/decree/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/jtmckay/decree/compare/v0.6.0...v0.6.1

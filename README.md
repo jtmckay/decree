@@ -35,7 +35,7 @@ Decisions are states of their own, cheapest first: a deterministic `check`, then
 curl -fsSL https://raw.githubusercontent.com/jtmckay/decree/main/install.sh | sh
 ```
 
-This installs the newest stable release (never a beta or release candidate while there is a stable one) for Linux or macOS, x86-64 or ARM, in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.3`. Releases before 0.6.4 have a binary for Linux x86-64 only. To build it yourself: `cargo install decree`, or from a tag, `cargo install --git https://github.com/jtmckay/decree --tag v0.6.3`.
+This installs the newest stable release (never a beta or release candidate while there is a stable one) for Linux or macOS, x86-64 or ARM, in `$XDG_BIN_HOME` (default `~/.local/bin`), with no sudo, after checking its sha256; run it again to update, or pin a version with `| sh -s -- v0.6.4`. Releases before 0.6.4 have a binary for Linux x86-64 only. To build it yourself: `cargo install decree`, or from a tag, `cargo install --git https://github.com/jtmckay/decree --tag v0.6.4`.
 
 **Coming from 0.4?** 0.5 is a rewrite, and there is no upgrade path or upgrade tool: finish pending 0.4 work with 0.4 first. 0.5 does not read a 0.4 `.decree/`; what changed is in the [changelog's 0.5.0 entry](CHANGELOG.md#050---2026-10-19).
 
